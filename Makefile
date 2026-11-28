@@ -2,7 +2,7 @@
 ## Makefile — Build system for The Tome of Programming Language Development
 ##
 ## Targets:
-##   make            — Build PDF with LuaLaTeX (default)
+##   make            — Build build/the-tome-of-langdev.pdf with LuaLaTeX (default)
 ##   make pdf        — Same as default
 ##   make xelatex    — Build with XeLaTeX
 ##   make pdflatex   — Build with pdfLaTeX
@@ -24,7 +24,8 @@ MAIN    := the-tome-of-langdev
 CLASS   := $(MAIN).cls
 LTX     := $(MAIN).ltx
 EXTENSIONS := tome-extensions.ltx tome-native-toolchain.ltx tome-description-languages.ltx tome-alternative-languages.ltx tome-runtime-interfaces.ltx
-PDF     := $(MAIN).pdf
+BUILD_DIR := build
+PDF     := $(BUILD_DIR)/$(MAIN).pdf
 BIB     := references.bib
 SUPPORT := $(wildcard support/*.sty)
 CHAPTERS := $(wildcard chapters/*.ltx)
@@ -35,34 +36,29 @@ ENGINE  := -lualatex
 
 all: pdf
 
-pdf:
-	$(LATEXMK) $(ENGINE) -shell-escape $(LTX)
-
-$(PDF): $(LTX) $(EXTENSIONS) $(CLASS) $(SUPPORT) $(CHAPTERS) $(BIB) .latexmkrc
-	$(LATEXMK) $(ENGINE) -shell-escape $(LTX)
+pdf $(PDF): $(LTX) $(EXTENSIONS) $(CLASS) $(SUPPORT) $(CHAPTERS) $(BIB) .latexmkrc
+	$(LATEXMK) $(ENGINE) $(LTX)
 
 xelatex:
-	$(LATEXMK) -pdfxe -shell-escape $(LTX)
+	$(LATEXMK) -pdfxe $(LTX)
 
 pdflatex:
-	$(LATEXMK) -pdf -shell-escape $(LTX)
+	$(LATEXMK) -pdf $(LTX)
 
 watch:
-	$(LATEXMK) $(ENGINE) -shell-escape -pvc $(LTX)
+	$(LATEXMK) $(ENGINE) -pvc $(LTX)
 
 clean:
 	$(LATEXMK) -c $(LTX)
-	rm -f *.synctex.gz *.synctex *.run.xml
 
 distclean:
 	$(LATEXMK) -C $(LTX)
-	rm -f $(PDF) *.synctex.gz *.synctex *.run.xml
 
 index:
-	xindy -M texindy -I xelatex -C utf8 $(MAIN).idx -o $(MAIN).ind
+	cd $(BUILD_DIR) && xindy -M texindy -I xelatex -C utf8 -t $(MAIN).ilg -o $(MAIN).ind $(MAIN).idx
 
 bib:
-	biber $(MAIN)
+	biber $(BUILD_DIR)/$(MAIN).bcf
 
 count:
 	@echo "=== Word count estimate ==="
@@ -86,9 +82,12 @@ lint:
 		fi; \
 	done || true
 	@echo "--- Undefined references ---"
-	@grep -oh '\\ref{[^}]*}' $(CHAPTERS) 2>/dev/null | sort -u > /tmp/refs.txt || true
-	@grep -oh '\\label{[^}]*}' $(CHAPTERS) $(LTX) $(EXTENSIONS) 2>/dev/null | sed 's/\\label/\\ref/' | sort -u > /tmp/labels.txt || true
-	@comm -23 /tmp/refs.txt /tmp/labels.txt | head -20 || true
+	@mkdir -p $(BUILD_DIR)
+	@tmp=$$(mktemp -d $(BUILD_DIR)/lint.XXXXXX) || exit 1; \
+		trap 'rm -f "$$tmp/refs.txt" "$$tmp/labels.txt"; rmdir "$$tmp"' EXIT; \
+		grep -oh '\\ref{[^}]*}' $(CHAPTERS) 2>/dev/null | sort -u > "$$tmp/refs.txt"; \
+		grep -oh '\\label{[^}]*}' $(CHAPTERS) $(LTX) $(EXTENSIONS) 2>/dev/null | sed 's/\\label/\\ref/' | sort -u > "$$tmp/labels.txt"; \
+		comm -23 "$$tmp/refs.txt" "$$tmp/labels.txt" | head -20
 	@echo "=== Lint complete ==="
 
 chapter-lengths:
@@ -100,6 +99,7 @@ check-expansion:
 
 help:
 	@echo "The Tome of Programming Language Development — Build System"
+	@echo "Build output: $(PDF)"
 	@echo ""
 	@echo "Targets:"
 	@echo "  make            Build PDF with LuaLaTeX (default)"

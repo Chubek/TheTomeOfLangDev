@@ -1,0 +1,91 @@
+% Source: dsl-eff-modeling.txt
+% Source: dsl-eng.txt
+% Source: funprog-for-dsl.txt
+% Semantics and Execution Models for DSLs
+
+\section{Name the Observation Before the Mechanism}\label{sec:dsl-433-semantics}
+
+The semantics of a DSL describes what its programs mean. An execution model explains how work proceeds at the level chosen by the language: transitions on events, evaluation of equations, query satisfaction, or expansion into another language. A runtime implementation realizes that model through queues, calls, threads, or generated instructions. These levels can be close in a tiny interpreter, but keeping their contracts distinct permits another implementation to produce the same observations. A language is difficult to validate when its meaning is merely whatever the current backend happens to do.
+
+Take a door controller with states \texttt{closed} and \texttt{open}. Event \texttt{unlock} moves from closed to open and emits \texttt{release}; event \texttt{close} moves back and emits \texttt{latched}. An unmatched event leaves the state unchanged and emits nothing. These rules describe a deliberately simple machine, not a physical guarantee about the door. Its observation is the ordered output-event sequence together with final state. Wall-clock latency and actuator success are outside this particular contract and would require additional modeling.
+
+\section{Make State and Event Ordering Explicit}
+
+A transition relation can map a current state and one input event to a next state and a finite output sequence. With deterministic transitions, this is a function on validated machines. The initial state is part of the program. Processing a finite input list repeatedly applies the function in list order. This definition settles what a batch means, but not how an asynchronous input source forms the batch. If two sources can arrive concurrently, specify ordering, accept nondeterminism, or expose timestamps and a tie-breaking policy.
+
+A declaration order can accidentally become a priority rule in a naive interpreter. Prevent that by rejecting duplicate state/event pairs, or deliberately define ordered matching and test it. Likewise, emitting an output before updating state differs from doing the update first if output callbacks can reenter the controller. The simplest implementation contract here forbids reentry during a step and publishes both the next state and output batch together. Supporting callbacks later is an extension of the effect protocol, not merely an alternative library call.
+
+\begin{center}
+\begin{tabular}{llll}
+\hline
+Before & Input & After & Output \\
+\hline
+closed & unlock & open & release \\
+open & unlock & open & empty \\
+open & close & closed & latched \\
+closed & close & closed & empty \\
+\hline
+\end{tabular}
+\end{center}
+
+\section{Relate Interpretation and Translation}
+
+An interpreter walks the model and computes its transitions. A generator might compile each state into a switch arm and each event into a branch. The generated source is an implementation artifact; it is not another copy of the domain model merely because it contains recognizable state names. A useful preservation condition compares the interpreter's observations with those of the compiled controller for the same initial state and input sequence. It need not compare allocation patterns or the internal number of branches.
+
+\Cref{fig:visual-433} presents the two routes to that boundary. Translation through a target language requires assumptions about target arithmetic, exceptions, evaluation order, and runtime services. An implementation using integer event tags must preserve the mapping from declared event identities to tags. An implementation using strings must preserve the language's equality convention. Testing only the common input \texttt{unlock, close} can miss a swapped tag or an incorrect unmatched-event policy. Include repeated and absent transitions in the reference traces.
+
+% Explanatory visual
+\begin{figure}[htbp]
+\centering
+\begin{tikzpicture}[tome diagram]
+\node[tome box dark] (m) at (0,0) {Validated machine};
+\node[tome box] (i) at (-2.5,-1.4) {Interpreter};
+\node[tome box] (g) at (2.5,-1.4) {Generated controller};
+\node[tome box accent] (o) at (0,-3) {State and output trace};
+\draw[tome arrow] (m) -- (i);
+\draw[tome arrow] (m) -- (g);
+\draw[tome arrow] (i) -- (o);
+\draw[tome arrow] (g) -- (o);
+\end{tikzpicture}
+\caption{Two mechanisms implement one observation contract. Agreement concerns visible transitions and outputs rather than internal instruction sequences.}
+\label{fig:visual-433}
+\end{figure}
+
+% Annotated walkthrough
+\section{Implement One Atomic Logical Step}
+
+The evaluator assumes a completely validated, immutable model, a declared input event, and exclusive access to the current runtime state. The output is a value returned to a caller, not an immediate call to an actuator. This arrangement allows a pure transition calculation to be tested independently from delivery. A delivery protocol would decide what happens if the caller cannot send the returned command. Retrying that delivery must not implicitly repeat the state transition.
+
+\begin{verbatim}
+step(machine, state, event):
+    candidates := machine.transitions[(state, event)]
+    assert length(candidates) <= 1  # Validation invariant.
+    if candidates is empty:
+        return (state, [])
+    transition := candidates[0]
+    return (transition.target, transition.outputs)
+
+run(machine, inputs):
+    state := machine.initial
+    trace := []
+    for event in inputs:
+        (state, outputs) := step(machine, state, event)
+        trace.append((event, state, outputs))
+    return trace
+\end{verbatim}
+
+On \texttt{unlock, unlock, close}, the returned states are open, open, closed, and outputs are release, empty, latched. A backend that emits release twice implements a different machine even though its final state agrees. A backend that processes close first may also finish closed on some fixtures while producing a different trace. The table and walkthrough therefore preserve intermediate observations. Extend the fixture with an unknown event identifier to test the API's policy: reject malformed input at the boundary or represent an explicitly declared catch-all event.
+
+\section{Choose Semantic Freedom Deliberately}
+
+Some DSLs specify a relation rather than a unique result. A scheduler might permit any ordering satisfying dependencies; a query language might leave row order unspecified. In such cases two implementations can differ while both conform. Define equivalence at the right level, such as a multiset of rows or a partial-order trace, and avoid tests that elevate one incidental order into a language guarantee. Conversely, do not erase order when it changes effects, resource use promised by the contract, or observable errors.
+
+Restricted expressiveness can make stronger analyses possible. Finite state and bounded inputs may permit exhaustive exploration, while unrestricted host callbacks can make even termination unclear. Restriction is useful when it buys a property users value, rather than as an end in itself. Record partial operations, external effects, and divergence explicitly. A semantics that describes only successful returns leaves implementers guessing about the hardest cases. The eventual execution mechanism should be chosen with these observations and obligations in view, so that optimization has a defined notion of behavior to preserve.
+
+\section{Define the Boundary Between a Logical Step and Delivery}
+
+Returning an output sequence from a transition makes the machine semantics testable, but an application still needs to deliver those outputs. Suppose the controller returns \texttt{release}, updates its state to open, and the actuator connection then fails. Replaying the entire input event may produce no output because the machine is already open. Rolling the state back may permit a later duplicate release if the actuator actually received the first command before the connection failed. The pure transition model alone cannot choose between these operational outcomes.
+
+One integration design records a logical transition and an identified command in durable application state before attempting delivery. A separate delivery component retries the command according to the actuator protocol. Another design treats commands as best-effort outputs and reports delivery failures without retry. These are different application contracts. Neither follows automatically from using a generated controller rather than an interpreter. Keep the machine's state, pending command state, and observed actuator state distinct so a diagnostic can explain which boundary failed.
+
+Tests should reflect the chosen contract. In the pure model, compare returned command sequences. In a delivery simulation, test a failed request, a lost response after successful receipt, and a repeated acknowledgement. If no durable delivery protocol is supported, state that limitation rather than letting users infer exactly-once physical action from a single logical output. This separation preserves a useful, small language semantics while leaving room for a carefully specified integration layer. It also prevents performance changes in command dispatch from silently changing what the domain language claims about state transitions or external effects.

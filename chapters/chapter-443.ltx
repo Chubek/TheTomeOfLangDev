@@ -1,0 +1,93 @@
+% Source: voelter-dsl.txt
+% Source: dsl-eff-modeling.txt
+% Source: dsls-in-action-debasish-ghosh-.txt
+% Configuration, Deployment, and Infrastructure DSLs
+
+\section{Distinguish Desired State From an Action Script}\label{sec:dsl-443-infrastructure}
+
+Configuration languages describe selected parameters and constraints. Deployment languages may also describe desired resources, dependencies, or action sequences. These are related domains with different semantics. A declaration \texttt{replicas = 3} can mean that an application reads the number three, that a planner proposes three instances, or that a controller repeatedly attempts to maintain three running instances. The notation alone does not establish which behavior is intended. A generated manifest is an artifact, not evidence that the deployed system currently satisfies it.
+
+Voelter's treatment of configuration parameters and the modeling text's feature constraints supply a foundation for separating choices from realization. The deployment example in this chapter extends those principles with an explicit illustrative planning protocol. It does not assume a particular infrastructure product. The model contains service identities, replica counts, and dependencies. A runtime adapter observes resources and applies a plan. Its credentials, network failures, and external API semantics remain implementation dependencies whose behavior must be accounted for at the application boundary.
+
+\section{Validate Both Local Values and Global Relationships}
+
+A replica count must be a nonnegative integer, but local type checking is only a beginning. A service may require a database, two resources may claim the same endpoint, and an environment may impose capacity limits. Model these relationships explicitly. If a resource name is unique only within a namespace, preserve the namespace in identity. A string that happens to match a display name is insufficient to identify the object to modify. Generated names also need collision checks after normalization to the target platform's naming rules.
+
+Defaults are semantic decisions. An omitted region can mean a documented fixed region, an inherited project value, or an error. Letting the operator's current shell environment choose silently makes the same configuration irreproducible. If environment-based values are supported, expose them as resolved inputs and include them in the plan's provenance, with sensitive values represented appropriately. A configuration checker should distinguish missing information from an intentionally unspecified choice delegated to the runtime. Otherwise a placeholder can reach deployment as though it were a validated value.
+
+\begin{center}
+\begin{tabular}{lp{0.30\linewidth}p{0.35\linewidth}}
+\hline
+Representation & What it establishes & What remains uncertain \\
+\hline
+Desired model & Requested configuration & Current external state \\
+Observed snapshot & State at observation time & Changes after observation \\
+Deployment plan & Proposed difference & Success of individual operations \\
+Execution report & Recorded outcomes & Future drift and availability \\
+\hline
+\end{tabular}
+\end{center}
+
+\section{Plan Against an Identified Observation}
+
+A plan is derived from a desired model and an observed snapshot. It should identify both. If the external system changes before application, a stale plan may delete or overwrite something it did not intend to target. Use generation checks, resource versions, or another explicit concurrency protocol supplied by the adapter. A purely textual diff cannot establish that an operation still applies to the same external resource. Distinguish stable resource identity from an address or name that may have been reused.
+
+\Cref{fig:visual-443} separates planning, application, and observation. A reconciliation loop returns to observation after applying work; it does not assume the world now equals the desired state. Idempotence is a property to establish for particular operations and observation boundaries. Repeating a request to create an unnamed resource can create duplicates. An operation key or provider-supported identity can make retries identifiable, but it does not automatically make every effect reversible. Specify the treatment of partial success and externally visible side effects.
+
+% Explanatory visual
+\begin{figure}[htbp]
+\centering
+\begin{tikzpicture}[tome diagram]
+\node[tome box] (d) at (-2.5,0) {Desired services};
+\node[tome box] (o) at (2.5,0) {Observed resources};
+\node[tome box dark] (p) at (0,-1.5) {Versioned plan};
+\node[tome box accent] (a) at (0,-3) {Apply and report};
+\draw[tome arrow] (d) -- (p);
+\draw[tome arrow] (o) -- (p);
+\draw[tome arrow] (p) -- (a);
+\draw[tome arrow] (a) to[bend right=35] (o);
+\end{tikzpicture}
+\caption{Planning compares two identified inputs. Application produces outcomes that must be observed again, rather than assuming successful convergence.}
+\label{fig:visual-443}
+\end{figure}
+
+% Annotated walkthrough
+\section{Recheck Preconditions at the Effect Boundary}
+
+Assume resources have stable identities and the adapter supports conditional updates against version tokens. The plan contains a dependency order, expected old versions, and intended operations. An operation returning an unknown outcome is not classified as failure without further observation: the remote side might have completed it before the connection broke. This distinction is central to correct retry behavior in the illustrative protocol.
+
+\begin{verbatim}
+reconcile(desired, adapter):
+    validate_model(desired)
+    observed := adapter.snapshot()
+    plan := diff_with_preconditions(desired, observed)
+    validate_capacity_and_dependencies(plan)
+    for operation in dependency_order(plan):
+        outcome := adapter.apply_conditionally(operation)
+        record(operation.identity, outcome)
+        if outcome is stale_precondition:
+            return NeedsFreshPlan
+        if outcome is unknown:
+            return NeedsObservation
+        if outcome is failure:
+            return PartialReport
+    return NeedsObservation
+\end{verbatim}
+
+With one observed replica and three desired replicas, the plan requests two additional identified instances or an adapter-defined scale operation. If another controller changes the service version before application, the conditional operation rejects the stale plan. After a timeout, observation determines whether the scale request took effect. Blindly repeating a non-idempotent create action can overshoot the desired count. A test adapter should model both a lost request and a lost response, because the caller sees a timeout in both cases.
+
+\section{Explain Failure in the Domain Vocabulary}
+
+Users need to know which desired resource failed to converge, which operation was attempted, and whether retry is meaningful. A stack trace from a generated client library is insufficient. Preserve source locations and resource identities through planning. Distinguish a model error, a conflicting observed state, an unsupported adapter capability, and an execution failure. Each requires a different response. A negative replica count belongs to validation; a resource modified by another owner belongs to concurrency handling.
+
+Security-sensitive configuration should express references to credentials or policies rather than casually embedding secrets into generated logs and artifacts. This is a concrete representation concern: a plan report often becomes a long-lived review artifact. Decide which values are needed to explain an operation and which should be represented by stable references or redacted summaries. The language's semantic model can remain explicit about required capabilities without exposing credential bytes as ordinary domain literals.
+
+\section{Test Drift, Partial Success, and Ownership}
+
+A dry plan tests derivation, not application. Build an adapter simulator with resource versions and controlled failures, then test partial application followed by reobservation. Start with service creation succeeding and endpoint attachment failing. The next plan should retain the created service, retry only work still required, and preserve ownership records. A planner that recomputes everything as fresh create operations may pass an empty-world example while leaking resources after every interrupted run.
+
+Deletion needs a separate policy. Removing a declaration might request deletion, leave an unmanaged resource, or require explicit retirement. Specify that choice and avoid deleting objects merely because their current names resemble generated names. Ownership should be represented through reliable identity and provenance, with a response to missing ownership information. This also matters when importing existing resources into management: adoption is a domain action with consequences, not simply another spelling of creation.
+
+Finally, define the promised convergence conditions. A controller cannot guarantee convergence if capacity is unavailable or an external actor continuously changes the same state. It can report lack of progress, conflicts, and the assumptions under which another attempt is justified. Keep the desired model stable while recording observations and outcomes separately. That separation lets authors review intent, operators diagnose reality, and implementers change reconciliation mechanisms without confusing a declarative request with a completed deployment.
+
+The planner's own implementation should avoid depending on display order unless the language defines that order. A dependency graph can admit several valid action sequences, but deletion may require reversing creation dependencies or using a separate retirement relation. Specify those semantics rather than applying one generic topological sort to every operation. Test a service that depends on an endpoint at creation time but must detach from it before deletion. Such asymmetric lifecycle rules are common enough to deserve explicit representation in the adapter contract, even when the domain notation remains a small set of desired resource declarations.

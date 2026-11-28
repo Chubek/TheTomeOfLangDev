@@ -1,0 +1,91 @@
+% Source: dsl-eff-modeling.txt
+% Source: voelter-dsl.txt
+% Source: funprog-for-dsl.txt
+% Interpretation, Incremental Evaluation, and Staging
+
+\section{Interpret Against a Defined Environment}\label{sec:dsl-440-evaluation}
+
+An interpreter computes the meaning of a program using its representation and an environment. That environment may contain variable values, device bindings, external services, or a logical clock. Make it explicit so the same model can be evaluated reproducibly. A rule \texttt{charge = units * rate} is pure only if both inputs are values supplied to the evaluation. If reading rate performs a network request, caching or reordering that read can change failures and observations. An apparently declarative notation does not eliminate effects hidden in lookup.
+
+The interpretation examples in the supplied modeling texts and Gibbons's distinction between deep and shallow embedding provide the foundation here. A deep embedding makes the expression tree available for evaluation and specialization. A shallow embedding can compute the result directly. Either needs a clear policy for errors, missing inputs, and repeated evaluation. The incremental evaluator developed below is an illustrative design over a pure expression graph, with explicit restrictions rather than a claim that arbitrary DSL programs can be cached safely.
+
+\section{Cache Results With Their Dependencies}
+
+Suppose subtotal is units times rate, and total is subtotal plus a fixed fee. Changing units invalidates subtotal and total but need not invalidate unrelated customer metadata. Record which input facts each derived result actually read. A cache entry contains a result, dependency versions, and the evaluator version or semantic profile. A model identity alone is insufficient: its contents, imported definitions, and relevant external values may have changed. Conversely, a presentation edit need not invalidate a result that depends only on resolved expression structure.
+
+Dynamic dependencies complicate invalidation. In \texttt{if preferred then discounted else standard}, only one branch may be evaluated. If preferred changes, the evaluator must rediscover the selected branch's dependencies. Retaining only the old branch's edges while updating the value can leave later edits to the new branch invisible. A conservative evaluator can depend on both branches; a precise evaluator replaces its dependency set after each successful evaluation. Both strategies can be correct, with different recomputation costs.
+
+\begin{center}
+\begin{tabular}{lp{0.31\linewidth}p{0.34\linewidth}}
+\hline
+Change & Required recomputation & Reusable information \\
+\hline
+Units value & Subtotal and total & Unrelated customer facts \\
+Selected branch & Value and dependency set & Stable operator definitions \\
+Evaluator semantics & Affected cached meanings & Source text if unchanged \\
+Comment only & Diagnostic coordinates & Pure semantic result \\
+\hline
+\end{tabular}
+\end{center}
+
+\section{Stage Stable Work Without Freezing Variable Facts}
+
+Staging divides computation between phases. A fixed rate known during deployment can specialize the expression to a multiplication by that constant; units remains a runtime input. This is not incremental evaluation: specialization creates residual work for a later phase, whereas caching reuses a result of earlier work. The techniques can cooperate, but their validity conditions differ. A cached result needs current dependencies; a specialized program needs assurance that facts treated as static are still valid for its use.
+
+\Cref{fig:visual-440} shows stable model facts feeding specialization and runtime values feeding residual evaluation. If a rate is effective only during one tariff interval, the generated artifact must identify that interval or receive rate dynamically. Omitting the interval from the artifact contract can turn a correct specialization into a stale operational decision. Similarly, compile-time evaluation of a partial expression can raise an error earlier than the source semantics permits. Do not move an unused failing branch into a mandatory earlier phase.
+
+% Explanatory visual
+\begin{figure}[htbp]
+\centering
+\begin{tikzpicture}[tome diagram]
+\node[tome box] (s) at (-2.5,0) {Stable rate and model};
+\node[tome box] (d) at (2.5,0) {Runtime units};
+\node[tome box dark] (r) at (-2.5,-1.6) {Residual expression};
+\node[tome box accent] (v) at (2.5,-1.6) {Evaluated charge};
+\draw[tome arrow] (s) -- node[left]{specialize} (r);
+\draw[tome arrow] (r) -- (v);
+\draw[tome arrow] (d) -- (v);
+\end{tikzpicture}
+\caption{Specialization removes work justified by stable facts. Runtime inputs remain explicit, and the residual artifact must retain the assumptions under which it was created.}
+\label{fig:visual-440}
+\end{figure}
+
+% Annotated walkthrough
+\section{Refresh a Pure Query and Replace Its Dependency Set}
+
+Assume finite acyclic expressions, immutable snapshots, and a pure evaluator. Reads occur through a tracking interface. Cache publication happens only after evaluation completes, so an exception does not publish a partial dependency set. Errors may themselves be cached only if the language defines their dependence and the cache records it. The simpler procedure below caches successful values and returns errors without installing a new entry.
+
+\begin{verbatim}
+evaluate(query, snapshot):
+    entry := cache.lookup(query, evaluator_version)
+    if entry exists and versions_match(entry.reads, snapshot):
+        return entry.value
+    with track_reads(snapshot) as reads:
+        value := interpret(query, reads)
+    replacement := Entry(value, reads.complete_version_set())
+    cache.replace(query, evaluator_version, replacement)
+    return value
+
+specialize(expression, static_environment):
+    fold only pure, total operations whose operands are static
+    retain residual nodes for dynamic values and unsafe folds
+    return residual_with_assumptions(static_environment)
+\end{verbatim}
+
+With units four, rate three, and fee two, total is fourteen. Changing units to five gives seventeen. Changing an unrelated note should reuse the result. Next use a conditional rate: flip its condition, reevaluate, then edit the newly selected branch. The last edit must invalidate total. This three-step fixture catches a cache that updates values correctly once but retains obsolete dependency edges. A comparison with a fresh interpreter supplies an oracle for each immutable snapshot.
+
+\section{Treat Effects as a Separate Protocol}
+
+A notification must not disappear merely because its surrounding expression was cached. Nor should recomputation send it twice. Separate pure planning from effect application, or model effects through explicit identities and delivery state. Incremental recomputation of a plan does not authorize replaying every action in that plan. External reads also need snapshots or version tokens if cached calculations depend on them. Time, randomness, and mutable services cannot be treated as unchanged merely because they have no ordinary model field.
+
+Cycles require an additional semantic story. Some languages define fixed points, others reject cycles, and still others use temporal delays that break instantaneous dependence. A generic recursive cache with an in-progress marker can detect a cycle, but cannot decide which interpretation is correct. The present evaluator rejects cycles. Extending it to recursive equations would require a convergence rule, an order on approximations, or another explicitly stated execution model. Such an extension changes semantics and testing obligations beyond adding another cache lookup.
+
+\section{Compare Reuse With Fresh Evaluation}
+
+A useful incremental test is a sequence of snapshots rather than a single changed file. Start with one model, change an input, switch a conditional branch, rename an unrelated declaration, and restore an earlier value. At each point compare the incremental result and diagnostic outcome with a clean interpreter over that exact snapshot. Record cache hits and executed queries as performance evidence, but never use a high hit rate as evidence of correctness. A cache that never invalidates is exceptionally successful by that metric.
+
+Memory retention is another cost. A small cached value can keep a large old model alive through captured environments or dependency objects. Measure retained snapshots and dependency counts over a long editing sequence, including deletions. An implementation that meets interactive latency goals for the first ten edits can still become unusable after a day. Bound cache lifetime or compact obsolete entries according to the system's actual reuse needs.
+
+Finally, document phase-sensitive failures. A malformed constant may fail during specialization; a missing runtime input fails during evaluation; delivery can fail after a plan has been produced. Report each in the author's vocabulary with the relevant origin and assumption set. The implementation may combine interpretation, incremental reuse, and residual code, but the user needs one coherent account of which facts were known, which work was reused, and why the resulting observation follows from the program.
+
+Cache identity must include the semantic operation being queried. Two observers over the same expression, such as its value and its explanatory trace, can have different dependencies and invalidation rules. A value may remain unchanged after a rename while an explanation containing the displayed name must change. Store these as separate queries or include the observer in the key. Comparing only result values when deciding whether to reuse diagnostics can otherwise leave stale names and locations in the editor. The reuse contract concerns the complete result of the particular observer, rather than an unspecified notion of the expression being unchanged.

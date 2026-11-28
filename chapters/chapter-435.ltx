@@ -1,0 +1,87 @@
+% Source: parr-dsl.txt
+% Source: dsl-eff-modeling.txt
+% Source: dsl-eng.txt
+% External DSLs, Grammars, and Language Workbenches
+
+\section{Own the Reader and Its Contract}\label{sec:dsl-435-external}
+
+An external DSL defines a notation whose accepted forms are independent of the implementation language's ordinary expression syntax. It needs a reader, but that reader may be hand written, generated, or assembled from parser combinators. Choosing an external language does not require inventing an entire compiler framework. It does require accepting responsibility for lexical conventions, grammatical structure, incomplete input, diagnostics, and the relationship between the reader's output and the domain model. A parser generator automates recognition machinery; it cannot decide what a timeout means.
+
+Consider a task language with declarations such as \texttt{task pack after compile timeout 5 s}. The words describe a dependency and a limit. The grammar can require the word \texttt{after} before a task name and a quantity after \texttt{timeout}. Whether the referenced task exists, whether the dependency graph is cyclic, and when the timer begins are separate questions. Keeping them separate gives clearer errors and makes it possible to reuse the same model with another notation or a programmatic builder.
+
+\section{Design a Small Grammar Around Unambiguous Cases}
+
+A useful first grammar has declarations, names, dependencies, and explicit units. Reserve only the keywords needed by the design and define how identifiers can be quoted if they collide. Specify comment syntax, character encoding assumptions, and whether line endings separate declarations. These details look minor until a formatter, editor, and batch compiler disagree about them. A grammar tested only on successful examples leaves its recovery behavior and lexical boundaries largely unspecified.
+
+Expression extensions deserve particular care. If a timeout later permits arithmetic, precedence and association become part of the language contract. A grammar accepting \texttt{2 + 3 * 4 s} must say how units bind and whether multiplication between quantities is permitted. Avoid resolving these questions through whichever parse tree a tool happens to choose. Transformations such as removing left recursion can change tree shape while preserving recognized strings; the elaborator must preserve the intended abstract syntax and associativity through that implementation change.
+
+\begin{center}
+\begin{tabular}{lp{0.31\linewidth}p{0.34\linewidth}}
+\hline
+Layer & Example failure & Useful diagnostic subject \\
+\hline
+Lexing & Unterminated quoted name & Original character range \\
+Parsing & Missing timeout quantity & Expected grammatical construct \\
+Resolution & Unknown predecessor & Name use and visible declarations \\
+Validation & Dependency cycle & Participating task declarations \\
+\hline
+\end{tabular}
+\end{center}
+
+\section{Use a Workbench as Infrastructure}
+
+A language workbench can connect grammar or metamodel definitions to editors, name resolution, validation, and generators. Voelter illustrates different approaches through Xtext, Spoofax, and MPS. Those examples demonstrate architectural choices, rather than a guarantee that every generated editor has the desired behavior. Investigate how a chosen environment represents references, incremental changes, diagnostics, and extensions. An attractive generated editor is useful evidence about one authoring path, but batch compilation and reproducible builds still need explicit interfaces.
+
+\Cref{fig:visual-435} shows a reader feeding both editing services and compilation through a shared representation. Avoid two subtly different implementations of scope lookup, one for completion and one for the compiler. An editor can offer incomplete suggestions, but an accepted reference must resolve consistently when the file is compiled. Similarly, validation should not depend on which files a user happened to open. Define the project boundary and dependency inputs so a clean command-line invocation can reconstruct the same program model.
+
+% Explanatory visual
+\begin{figure}[htbp]
+\centering
+\begin{tikzpicture}[tome diagram]
+\node[tome box] (s) at (0,0) {Task text};
+\node[tome box dark] (r) at (0,-1.4) {Reader and model};
+\node[tome box] (e) at (-2.6,-3) {Editor services};
+\node[tome box accent] (b) at (2.6,-3) {Batch compiler};
+\draw[tome arrow] (s) -- (r);
+\draw[tome arrow] (r) -- (e);
+\draw[tome arrow] (r) -- (b);
+\end{tikzpicture}
+\caption{Editing and compilation share the reader's structural and binding contracts. Opening a file should not change its meaning.}
+\label{fig:visual-435}
+\end{figure}
+
+% Annotated walkthrough
+\section{Recover for Editing and Reject Before Execution}
+
+The following pipeline permits an editor to retain malformed declarations as explicit error nodes. It does not turn those nodes into empty tasks. Recovery synchronizes at a declaration boundary that the grammar reserves for this purpose. A batch compiler can display several errors in one invocation, but it publishes no executable artifact while an error remains. This keeps useful editing behavior separate from the acceptance condition of the language.
+
+\begin{verbatim}
+compile_tasks(text, imports):
+    tokens := lex_with_ranges(text)
+    syntax := parse_recovering(tokens, boundary="task")
+    report(syntax.errors)
+    declarations := collect_nonerror_declarations(syntax)
+    report_duplicate_names(declarations)
+    model := resolve_references(declarations, imports)
+    if no_frontend_errors():
+        report_cycles(model.dependencies)
+        report_invalid_quantities(model)
+    if any_errors(): return no_artifact
+    return generate_from_validated(model)
+\end{verbatim}
+
+Try a file containing a valid \texttt{compile} declaration, a malformed \texttt{pack} timeout, and a valid \texttt{ship} declaration. The editor should still display the last task. The compiler should refuse to produce a partially usable application. Next fix the quantity but introduce \texttt{pack after ship} and \texttt{ship after pack}. Parsing now succeeds, and the cycle diagnostic identifies a semantic problem. This trace distinguishes recognition from acceptance and prevents a misleading message that calls every rejected program a syntax error.
+
+\section{Maintain the Reader as the Language Evolves}
+
+Version grammar changes against an existing corpus, including malformed examples used to assess recovery. A newly reserved keyword can break old identifiers even when every valid old syntax production remains present. A more permissive grammar can also change how a formerly invalid prefix is recovered, degrading diagnostics. Review both accepted programs and common mistakes. Include round-trip tests when a formatter or source transformer is part of the toolchain, and preserve comments according to an explicit policy.
+
+The principal tradeoff is control versus maintenance. A dedicated notation can match domain reasoning and deliver precise errors, while an internal DSL gets substantial infrastructure from its host. Workbenches can reduce implementation effort, but their extension and distribution models become dependencies of the language project. Build a narrow vertical prototype before committing: edit one task, resolve one import, reject one cycle, generate one artifact, and reproduce the result outside the IDE. That exercise reveals whether the infrastructure supports the language's actual contract, rather than merely recognizing its most convenient example.
+
+\section{Keep Grammar Actions Free of Domain Effects}
+
+A parser may revisit input while choosing between alternatives or recovering from an error. Performing deployment, file writes, or other irreversible domain actions inside grammar actions makes such revisiting observable. Even a deterministic parser can accept an early declaration and later discover that the file is invalid. Prefer constructing syntax or a private model during reading, then validate and execute through an explicit publication boundary. This is a design rule about effects, independent of whether the parser is generated or handwritten.
+
+Consider two alternatives beginning with a task name, one declaring a task and another referencing it. A speculative reader might try the declaration alternative before rejecting it. If that action registers a live task immediately, the failed alternative can leave behind a ghost declaration. Building an immutable candidate node avoids that leak. Semantic predicates that consult a symbol table can be legitimate when the language requires context-sensitive recognition, but their dependencies and rollback behavior need an explicit contract. Avoid letting a performance shortcut accidentally define declaration visibility.
+
+Test long common prefixes, malformed delimiters, and a declaration ending at the end of the file. Include a file that is valid until its last token and require that no executable artifact is published when that token is wrong. For editor services, verify that recovery preserves later independent declarations without promoting error nodes to accepted constructs. These fixtures assess the reader as an interactive and batch component, beyond its ability to parse one canonical example. They also make it easier to replace the parsing strategy later, because execution and semantic acceptance do not depend on the order in which grammar alternatives were explored.

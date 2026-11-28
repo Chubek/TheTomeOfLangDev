@@ -5,12 +5,12 @@ See the Tome’s [bibliographic essay](../chapters/chapter-129.ltx) for reading
 strategies and examples of how to handle incomplete or mislabeled extracts.
 Chapter links below use stable file IDs, not the numbers printed in the PDF.
 
-- **1,270 files**; **1,092 distinct byte sequences**
+- **1,279 files**; **1,098 distinct byte sequences**
   (not necessarily distinct publications).
 - **9 empty**, **46 whitespace-only**, and **7 other
   extracts below 512 bytes**.
-- **424 file names** have explicit chapter source notes;
-  those notes cover **404** distinct byte sequences.
+- **433 file names** have explicit chapter source notes;
+  those notes cover **410** distinct byte sequences.
 
 A chapter link comes from a `% Source:` note in that chapter. An alias
 with identical bytes can share the reading reference, but does not
@@ -26,18 +26,18 @@ a term in a bibliography can trigger a match and broken OCR can hide one.
 
 | Reading lens | Distinct matching texts | Search phrases |
 | --- | ---: | --- |
-| Grammar | 206 | `lexical analysis`, `context-free grammar`, `parser combinator` |
-| Types | 407 | `type inference`, `type checking`, `type theory`, `effect system` |
-| Lisp | 175 | `common lisp`, `interlisp`, `lisp machine` |
+| Grammar | 209 | `lexical analysis`, `context-free grammar`, `parser combinator` |
+| Types | 411 | `type inference`, `type checking`, `type theory`, `effect system` |
+| Lisp | 176 | `common lisp`, `interlisp`, `lisp machine` |
 | Scheme | 77 | `scheme report`, `r7rs`, `scheme compiler`, `scheme implementation` |
-| Functional | 330 | `functional language`, `graph reduction`, `closure conversion` |
-| Design | 507 | `language design`, `domain-specific language`, `language evolution` |
-| IR | 408 | `intermediate representation`, `intermediate language`, `sea of nodes` |
+| Functional | 334 | `functional language`, `graph reduction`, `closure conversion` |
+| Design | 512 | `language design`, `domain-specific language`, `language evolution` |
+| IR | 410 | `intermediate representation`, `intermediate language`, `sea of nodes` |
 | SSA | 227 | `static single assignment`, `dataflow analysis`, `data-flow analysis` |
-| Assurance | 162 | `abstract interpretation`, `symbolic execution`, `translation validation` |
-| Instruction | 213 | `instruction selection`, `instruction set architecture`, `assemblers` |
-| Allocation | 285 | `register allocation`, `instruction scheduling`, `register pressure` |
-| Runtime | 671 | `virtual machine`, `garbage collection`, `operating system` |
+| Assurance | 163 | `abstract interpretation`, `symbolic execution`, `translation validation` |
+| Instruction | 214 | `instruction selection`, `instruction set architecture`, `assemblers` |
+| Allocation | 286 | `register allocation`, `instruction scheduling`, `register pressure` |
+| Runtime | 675 | `virtual machine`, `garbage collection`, `operating system` |
 | Adaptive | 162 | `just-in-time`, `on-stack replacement`, `deoptimization`, `meta-tracing` |
 
 | Local file | Extract status | Identical copy | Reading lenses | Chapter source notes |
@@ -370,9 +370,14 @@ a term in a bibliography can trigger a match and broken OCR can hide one.
 | [`dlang-book.txt`](../sources/dlang-book.txt) | Text present | — | Types, Functional, Design, Runtime | — |
 | [`dlang-programming-in.txt`](../sources/dlang-programming-in.txt) | Text present | — | Types, Functional, Runtime | — |
 | [`dlang-specs.txt`](../sources/dlang-specs.txt) | Text present | — | Grammar, Types, Design, Instruction, Runtime | [183](../chapters/chapter-183.ltx), [400](../chapters/chapter-400.ltx), [405](../chapters/chapter-405.ltx) |
-| [`domain-specifc-langs.txt`](../sources/domain-specifc-langs.txt) | Text present | — | Grammar, Types, Functional, Design, IR, Assurance, Instruction, Allocation, Runtime | [186](../chapters/chapter-186.ltx) |
-| [`domain-specific-lang-eng.txt`](../sources/domain-specific-lang-eng.txt) | Text present | — | Grammar, Types, Functional, Design, IR, SSA, Runtime | [135](../chapters/chapter-135.ltx), [138](../chapters/chapter-138.ltx), [186](../chapters/chapter-186.ltx) |
+| [`domain-specifc-langs.txt`](../sources/domain-specifc-langs.txt) | Text present | — | Grammar, Types, Functional, Design, IR, Assurance, Instruction, Allocation, Runtime | [186](../chapters/chapter-186.ltx), [430](../chapters/chapter-430.ltx) (alias), [431](../chapters/chapter-431.ltx) (alias), [432](../chapters/chapter-432.ltx) (alias), [433](../chapters/chapter-433.ltx) (alias), [435](../chapters/chapter-435.ltx) (alias), [436](../chapters/chapter-436.ltx) (alias), [437](../chapters/chapter-437.ltx) (alias), [438](../chapters/chapter-438.ltx) (alias), [439](../chapters/chapter-439.ltx) (alias), [440](../chapters/chapter-440.ltx) (alias), [442](../chapters/chapter-442.ltx) (alias), [443](../chapters/chapter-443.ltx) (alias), [444](../chapters/chapter-444.ltx) (alias), [445](../chapters/chapter-445.ltx) (alias), [447](../chapters/chapter-447.ltx) (alias), [448](../chapters/chapter-448.ltx) (alias), [449](../chapters/chapter-449.ltx) (alias) |
+| [`domain-specific-lang-eng.txt`](../sources/domain-specific-lang-eng.txt) | Text present | — | Grammar, Types, Functional, Design, IR, SSA, Runtime | [135](../chapters/chapter-135.ltx), [138](../chapters/chapter-138.ltx), [186](../chapters/chapter-186.ltx), [430](../chapters/chapter-430.ltx) (alias), [431](../chapters/chapter-431.ltx) (alias), [432](../chapters/chapter-432.ltx) (alias), [433](../chapters/chapter-433.ltx) (alias), [435](../chapters/chapter-435.ltx) (alias), [436](../chapters/chapter-436.ltx) (alias), [437](../chapters/chapter-437.ltx) (alias), [438](../chapters/chapter-438.ltx) (alias), [439](../chapters/chapter-439.ltx) (alias), [440](../chapters/chapter-440.ltx) (alias), [441](../chapters/chapter-441.ltx) (alias), [442](../chapters/chapter-442.ltx) (alias), [443](../chapters/chapter-443.ltx) (alias), [444](../chapters/chapter-444.ltx) (alias), [447](../chapters/chapter-447.ltx) (alias), [448](../chapters/chapter-448.ltx) (alias), [449](../chapters/chapter-449.ltx) (alias) |
 | [`donald-e.-knuth-computers-&-typesetting-volume-a--the-texbook-addison-wesley-professional-1986.txt`](../sources/donald-e.-knuth-computers-%26-typesetting-volume-a--the-texbook-addison-wesley-professional-1986.txt) | Text present | — | Grammar, Lisp, Design, Allocation, Runtime | — |
+| [`dsl-eff-modeling.txt`](../sources/dsl-eff-modeling.txt) | Text present | [`domain-specifc-langs.txt`](../sources/domain-specifc-langs.txt) | Grammar, Types, Functional, Design, IR, Assurance, Instruction, Allocation, Runtime | [430](../chapters/chapter-430.ltx), [431](../chapters/chapter-431.ltx), [432](../chapters/chapter-432.ltx), [433](../chapters/chapter-433.ltx), [435](../chapters/chapter-435.ltx), [436](../chapters/chapter-436.ltx), [437](../chapters/chapter-437.ltx), [438](../chapters/chapter-438.ltx), [439](../chapters/chapter-439.ltx), [440](../chapters/chapter-440.ltx), [442](../chapters/chapter-442.ltx), [443](../chapters/chapter-443.ltx), [444](../chapters/chapter-444.ltx), [445](../chapters/chapter-445.ltx), [447](../chapters/chapter-447.ltx), [448](../chapters/chapter-448.ltx), [449](../chapters/chapter-449.ltx), [186](../chapters/chapter-186.ltx) (alias) |
+| [`dsl-eng.txt`](../sources/dsl-eng.txt) | Text present | [`domain-specific-lang-eng.txt`](../sources/domain-specific-lang-eng.txt) | Grammar, Types, Functional, Design, IR, SSA, Runtime | [430](../chapters/chapter-430.ltx), [431](../chapters/chapter-431.ltx), [432](../chapters/chapter-432.ltx), [433](../chapters/chapter-433.ltx), [435](../chapters/chapter-435.ltx), [436](../chapters/chapter-436.ltx), [437](../chapters/chapter-437.ltx), [438](../chapters/chapter-438.ltx), [439](../chapters/chapter-439.ltx), [135](../chapters/chapter-135.ltx) (alias), [138](../chapters/chapter-138.ltx) (alias), [186](../chapters/chapter-186.ltx) (alias), [440](../chapters/chapter-440.ltx) (alias), [441](../chapters/chapter-441.ltx) (alias), [442](../chapters/chapter-442.ltx) (alias), [443](../chapters/chapter-443.ltx) (alias), [444](../chapters/chapter-444.ltx) (alias), [447](../chapters/chapter-447.ltx) (alias), [448](../chapters/chapter-448.ltx) (alias), [449](../chapters/chapter-449.ltx) (alias) |
+| [`dsl-for-game-design.txt`](../sources/dsl-for-game-design.txt) | Text present | — | — | [436](../chapters/chapter-436.ltx), [444](../chapters/chapter-444.ltx) |
+| [`dsl-with-comptime-metaprog.txt`](../sources/dsl-with-comptime-metaprog.txt) | Text present | — | Functional, Design, Runtime | [446](../chapters/chapter-446.ltx), [447](../chapters/chapter-447.ltx) |
+| [`dsls-in-action-debasish-ghosh-.txt`](../sources/dsls-in-action-debasish-ghosh-.txt) | Text present | — | Grammar, Types, Lisp, Functional, Design, IR, Runtime | [430](../chapters/chapter-430.ltx), [431](../chapters/chapter-431.ltx), [434](../chapters/chapter-434.ltx), [441](../chapters/chapter-441.ltx), [442](../chapters/chapter-442.ltx), [443](../chapters/chapter-443.ltx), [445](../chapters/chapter-445.ltx), [446](../chapters/chapter-446.ltx), [449](../chapters/chapter-449.ltx) |
 | [`dual-language-self-hosted-bootstrapping.txt`](../sources/dual-language-self-hosted-bootstrapping.txt) | Text present | — | Grammar, Design, Runtime, Adaptive | — |
 | [`dybvig-scheme-4thed.txt`](../sources/dybvig-scheme-4thed.txt) | Text present | — | Lisp, Scheme, Design, Runtime | [163](../chapters/chapter-163.ltx) |
 | [`dynamic-logic-for-ir-il.txt`](../sources/dynamic-logic-for-ir-il.txt) | Text present | — | Types, IR, Assurance, Runtime, Adaptive | — |
@@ -484,6 +489,7 @@ a term in a bibliography can trigger a match and broken OCR can hide one.
 | [`funlang-tr-cc.txt`](../sources/funlang-tr-cc.txt) | Text present | — | Grammar, Types, Functional, Design, Runtime | — |
 | [`funprog-cc-compiler-const.txt`](../sources/funprog-cc-compiler-const.txt) | Text present | — | Grammar, Types, Functional, Design, Runtime | — |
 | [`funprog-ctrlflow-analysis.txt`](../sources/funprog-ctrlflow-analysis.txt) | Text present | [`ctrlflow-analysis-of-funprog.txt`](../sources/ctrlflow-analysis-of-funprog.txt) | Grammar, Types, Scheme, Functional, Design, IR, SSA, Assurance, Runtime | — |
+| [`funprog-for-dsl.txt`](../sources/funprog-for-dsl.txt) | Text present | — | Grammar, Types, Functional, Design, Assurance, Runtime | [433](../chapters/chapter-433.ltx), [434](../chapters/chapter-434.ltx), [440](../chapters/chapter-440.ltx), [441](../chapters/chapter-441.ltx), [445](../chapters/chapter-445.ltx), [446](../chapters/chapter-446.ltx), [448](../chapters/chapter-448.ltx) |
 | [`funprog-prespective-on-ssa-opt-cc.txt`](../sources/funprog-prespective-on-ssa-opt-cc.txt) | Text present | [`functional-perspective-on-ssa.txt`](../sources/functional-perspective-on-ssa.txt) | Functional, Design, IR, SSA, Assurance | — |
 | [`fusion-based-regalloc.txt`](../sources/fusion-based-regalloc.txt) | Text present | — | Design, SSA, Allocation, Runtime | — |
 | [`fututure-computers-logic-ctrlflow-dataflow.txt`](../sources/fututure-computers-logic-ctrlflow-dataflow.txt) | Text present | — | Runtime | — |
@@ -850,6 +856,7 @@ a term in a bibliography can trigger a match and broken OCR can hide one.
 | [`p-code-pail4-ir-il.txt`](../sources/p-code-pail4-ir-il.txt) | Whitespace only | — | — | — |
 | [`parallel-ir-il.txt`](../sources/parallel-ir-il.txt) | Text present | — | Design, IR, Runtime | [197](../chapters/chapter-197.ltx) |
 | [`parallelizing-and-vect-opt-cc-compiler.txt`](../sources/parallelizing-and-vect-opt-cc-compiler.txt) | Text present | — | SSA, Assurance, Allocation, Runtime | — |
+| [`parr-dsl.txt`](../sources/parr-dsl.txt) | Text present | — | Grammar, Types, Functional, Design, IR, Instruction, Allocation, Runtime | [432](../chapters/chapter-432.ltx), [435](../chapters/chapter-435.ltx), [439](../chapters/chapter-439.ltx), [447](../chapters/chapter-447.ltx), [448](../chapters/chapter-448.ltx) |
 | [`parred-elim-ssa.txt`](../sources/parred-elim-ssa.txt) | Text present | — | Design, SSA | — |
 | [`parsing-and-type-inference.txt`](../sources/parsing-and-type-inference.txt) | Text present | — | Grammar, Types, Design | — |
 | [`parsing-languages-by-pattern-matching-backus-naur.txt`](../sources/parsing-languages-by-pattern-matching-backus-naur.txt) | Text present | — | Design, IR, Runtime | [136](../chapters/chapter-136.ltx) |
@@ -950,6 +957,7 @@ a term in a bibliography can trigger a match and broken OCR can hide one.
 | [`programming-algos-in-lisp.txt`](../sources/programming-algos-in-lisp.txt) | Text present | — | Grammar, Types, Lisp, Functional, Runtime | [158](../chapters/chapter-158.ltx) |
 | [`programming-and-metaprogramming-in-scheme.txt`](../sources/programming-and-metaprogramming-in-scheme.txt) | Text present | [`prog-and-metaprog-in-scheme.txt`](../sources/prog-and-metaprog-in-scheme.txt) | Types, Lisp, Scheme, Functional, Runtime | [163](../chapters/chapter-163.ltx) |
 | [`programming-based-formallang-implement-design.txt`](../sources/programming-based-formallang-implement-design.txt) | Text present | [`prog-based-automata-formal-lang.txt`](../sources/prog-based-automata-formal-lang.txt) | Grammar, Runtime | — |
+| [`programming-dsls-in-kotlin-venkat-subramaniam-.txt`](../sources/programming-dsls-in-kotlin-venkat-subramaniam-.txt) | Text present | — | Types, Design | [434](../chapters/chapter-434.ltx), [437](../chapters/chapter-437.ltx), [438](../chapters/chapter-438.ltx), [449](../chapters/chapter-449.ltx) |
 | [`programming-in-martin-lofs-type-theory.txt`](../sources/programming-in-martin-lofs-type-theory.txt) | Text present | — | Types, Functional | — |
 | [`programming-language-design-and-implementation-torben-Ægidius-mogensen-.txt`](../sources/programming-language-design-and-implementation-torben-%C3%86gidius-mogensen-.txt) | Text present | — | Grammar, Types, Functional, Design, IR, SSA, Instruction, Allocation, Runtime | — |
 | [`programming-language-pragmatics-michael-l.-scott-.txt`](../sources/programming-language-pragmatics-michael-l.-scott-.txt) | Text present | [`lang-pragmatics.txt`](../sources/lang-pragmatics.txt) | Grammar, Types, Lisp, Scheme, Functional, Design, IR, SSA, Instruction, Allocation, Runtime, Adaptive | [181](../chapters/chapter-181.ltx) (alias) |
@@ -1288,6 +1296,7 @@ a term in a bibliography can trigger a match and broken OCR can hide one.
 | [`vm-non-restrict-fn.txt`](../sources/vm-non-restrict-fn.txt) | Text present | — | Grammar, Functional, IR, Runtime | — |
 | [`vm-researech-survey.txt`](../sources/vm-researech-survey.txt) | Text present | — | Runtime | — |
 | [`vm-ssa.txt`](../sources/vm-ssa.txt) | Text present | — | Design, IR, SSA, Assurance, Runtime, Adaptive | [208](../chapters/chapter-208.ltx), [241](../chapters/chapter-241.ltx) |
+| [`voelter-dsl.txt`](../sources/voelter-dsl.txt) | Text present | [`domain-specific-lang-eng.txt`](../sources/domain-specific-lang-eng.txt) | Grammar, Types, Functional, Design, IR, SSA, Runtime | [440](../chapters/chapter-440.ltx), [441](../chapters/chapter-441.ltx), [442](../chapters/chapter-442.ltx), [443](../chapters/chapter-443.ltx), [444](../chapters/chapter-444.ltx), [447](../chapters/chapter-447.ltx), [448](../chapters/chapter-448.ltx), [449](../chapters/chapter-449.ltx), [135](../chapters/chapter-135.ltx) (alias), [138](../chapters/chapter-138.ltx) (alias), [186](../chapters/chapter-186.ltx) (alias), [430](../chapters/chapter-430.ltx) (alias), [431](../chapters/chapter-431.ltx) (alias), [432](../chapters/chapter-432.ltx) (alias), [433](../chapters/chapter-433.ltx) (alias), [435](../chapters/chapter-435.ltx) (alias), [436](../chapters/chapter-436.ltx) (alias), [437](../chapters/chapter-437.ltx) (alias), [438](../chapters/chapter-438.ltx) (alias), [439](../chapters/chapter-439.ltx) (alias) |
 | [`wait-goose-compiler-const.txt`](../sources/wait-goose-compiler-const.txt) | Text present | — | Grammar, Types, Design, IR, Assurance, Instruction, Allocation, Runtime | — |
 | [`whose-baseline-compiler-is-it-anyways.txt`](../sources/whose-baseline-compiler-is-it-anyways.txt) | Text present | — | Design, IR, Assurance, Instruction, Allocation, Runtime, Adaptive | [251](../chapters/chapter-251.ltx), [257](../chapters/chapter-257.ltx), [260](../chapters/chapter-260.ltx) |
 | [`why-n1-uses-funclangs.txt`](../sources/why-n1-uses-funclangs.txt) | Text present | — | Functional, Design, Runtime | — |

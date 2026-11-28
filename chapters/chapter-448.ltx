@@ -1,0 +1,94 @@
+% Source: funprog-for-dsl.txt
+% Source: voelter-dsl.txt
+% Source: parr-dsl.txt
+% Source: dsl-eff-modeling.txt
+% Performance Analysis and Optimization of DSLs
+
+\section{Measure the Complete Use Case}\label{sec:dsl-448-performance}
+
+A DSL introduces several potential costs: reading source, building models, validating constraints, generating code, compiling the target, executing it, and retaining editing state. Improving one stage can worsen another. A deep embedding may allocate a large syntax tree but enable fusion that removes runtime intermediates. A shallow embedding may avoid syntax allocation but make global optimization unavailable. Measure the workflow users experience, with phase-level detail sufficient to explain a change. Generated line count and interpreter dispatch count are not substitutes for elapsed time and resource measurements.
+
+The supplied sources discuss representation choices, translation patterns, and platform influence. The optimization procedure here applies those principles to an illustrative query pipeline. Its domain is a finite ordered sequence of records with pure filtering and projection. Define the observations as ordered output records and specified errors. This restricted setting permits concrete transformations without suggesting that all declarative DSLs share the same legal optimizations. A workflow with external effects or a simulator with numerical approximation needs a different preservation argument.
+
+\section{Establish What a Rewrite Must Preserve}
+
+Suppose a pipeline filters records by positive balance and then projects account identifiers. A fused loop can test the predicate and append the projected identifier without materializing an intermediate sequence. This preserves output order and values when the operations are pure and their demand behavior is unchanged. If projection can fail, it should still execute only for records passing the filter. Moving projection before filtering can raise an error on a record the original program would discard. Purity alone does not imply totality.
+
+Combining adjacent filters also needs care. Under left-to-right short-circuit semantics, the second predicate is evaluated only when the first succeeds. Reversing them can change errors or cost even if their boolean conjunction is commutative for successful values. Similarly, common-subexpression elimination can remove repeated service reads only if they denote the same stable value under the effect model. The optimizer should consume type, effect, and dependency facts established by validation, and invalidate those facts after transformations that change their assumptions.
+
+\begin{center}
+\begin{tabular}{lp{0.30\linewidth}p{0.35\linewidth}}
+\hline
+Optimization & Required assumption & Counterexample to check \\
+\hline
+Filter/map fusion & Same order and demand & Projection fails on rejected row \\
+Filter reordering & Compatible errors and effects & Second predicate divides by zero \\
+Constant folding & Stable inputs and arithmetic & Overflow differs by target \\
+Caching & Complete dependency identity & Changed external rate remains cached \\
+\hline
+\end{tabular}
+\end{center}
+
+\section{Retain Domain Structure Long Enough to Optimize}
+
+An early translation into opaque host callbacks can hide opportunities such as shared predicates, constant parameters, or bounded iteration. A semantic representation can retain filter and projection nodes until an optimizer has applied justified transformations. Then lower into target loops or an interpreter plan. This is one practical advantage of deep embedding. Its cost is maintaining the intermediate representation and its invariants. Do not retain multiple redundant forms indefinitely without a clear ownership and invalidation policy.
+
+\Cref{fig:visual-448} distinguishes the semantic rewrite from target lowering. A faster target loop is evidence about one implementation and workload, while the preservation check concerns the source observations. Keep both. A target compiler may already fuse or inline some operations, making a DSL-level rewrite unnecessary. Conversely, domain knowledge unavailable to the target compiler can justify a substantial improvement. Inspect emitted structure and profile the complete pipeline before attributing a speedup to a particular transformation.
+
+% Explanatory visual
+\begin{figure}[htbp]
+\centering
+\begin{tikzpicture}[tome diagram]
+\node[tome box] (s) at (-2.5,0) {Filter then project};
+\node[tome box dark] (f) at (2.5,0) {Fused semantic plan};
+\node[tome box] (a) at (-2.5,-1.6) {Reference outputs};
+\node[tome box accent] (l) at (2.5,-1.6) {Target loop};
+\draw[tome arrow] (s) -- node[above]{justify rewrite} (f);
+\draw[tome arrow] (s) -- (a);
+\draw[tome arrow] (f) -- (l);
+\draw[tome dashed] (a) -- node[below]{compare} (l);
+\end{tikzpicture}
+\caption{Semantic preservation and target performance are separate checks. Fusion removes an intermediate sequence while retaining predicate-before-projection demand.}
+\label{fig:visual-448}
+\end{figure}
+
+% Annotated walkthrough
+\section{Fuse Without Evaluating Rejected Projections}
+
+Assume an ordered finite input, a total pure predicate, and no externally visible allocation semantics. The projection is pure but may report a domain error. Both reference and fused implementations stop at the first demanded error in input order. The fused loop below preserves that order and avoids allocating the intermediate filtered sequence. It does not reorder records or evaluate the projection speculatively.
+
+\begin{verbatim}
+reference(records, predicate, project):
+    selected := []
+    for record in records:
+        if predicate(record): selected.append(record)
+    return [project(record) for record in selected]
+
+fused(records, predicate, project):
+    result := []
+    for record in records:
+        if predicate(record):
+            result.append(project(record))
+    return result
+
+# Additional precondition: predicate is total on all inputs.
+# Otherwise fusion can change which error is observed first.
+\end{verbatim}
+
+The total-predicate precondition matters because the reference evaluates every predicate before any projection. If a late predicate fails and an early projection fails, fusion changes the first error. Under a total predicate, a discarded record with an invalid identifier does not trigger projection in either implementation. Test that case and an accepted record with an invalid identifier. The latter must fail in the same input order. This trace illustrates why an optimization argument must include errors, rather than comparing only successful output vectors.
+
+\section{Separate Cost Models From Measurements}
+
+A cost model predicts effects such as intermediate elements allocated, predicate calls, projection calls, or retained model nodes. Measurements establish what a particular implementation does on particular inputs and hardware. Fusion can remove one vector while increasing instruction-cache pressure after aggressive inlining. A memo table can reduce evaluation work while retaining old snapshots. Use a simple model to identify a hypothesis, then measure the relevant phases and resources. Report workload shape and variability rather than a single unexplained speed ratio.
+
+For an editor, tail latency after a small change can matter more than total clean-build throughput. For a deployment tool, external API latency can dominate parser cost. For a simulator, numerical stepping can dominate language dispatch. Benchmark representative sizes, skew, and update sequences. A language optimization that accelerates a synthetic million-node expression may be irrelevant if ordinary users wait on project loading or error recovery. Performance work should follow the supported task, not the easiest loop to benchmark.
+
+\section{Keep Optimization Explanations and Limits Reviewable}
+
+Expose enough information to explain an optimized plan when users need to understand resource behavior. A query author may benefit from seeing that an index was selected or that a large intermediate result remains. Keep implementation details out of routine authoring unless they support an actual decision. An expert plan view can show preserved order, estimated cardinality, and unsupported rewrites, while the basic domain notation remains stable. This permits optimization without turning every program into a hand-written backend plan.
+
+Use differential tests over small exhaustive inputs before measuring large workloads. Include empty input, all rejected records, duplicate identifiers, a failing accepted projection, and boundary numeric values. If arithmetic is fixed width, retain its overflow convention in folding and reassociation. If floating-point results are observable, avoid assuming exact associativity. Target-specific optimizations should declare the execution profile in the artifact so a result produced under relaxed arithmetic is not mistaken for the strict profile.
+
+Optimization can also motivate a language restriction. Bounded collections, pure guards, or explicit resource limits can make performance more predictable and analysis stronger. Such restrictions belong in the design contract and should solve a real user problem. Hiding unpredictable work behind a concise construct can make a DSL harder to operate than a longer general-purpose program. A successful implementation lets users express domain decisions clearly while giving maintainers enough structure to improve performance under a precisely stated account of the behavior that must remain unchanged.
+
+A performance result should retain enough context to be repeated: model size and shape, input distribution, implementation versions, target profile, warm-up policy, and the measured observation interval. Separate one-time preparation from repeated execution when reporting amortized benefits. A specialized artifact can execute faster yet lose overall when it is generated for a single short run. Conversely, a costly preparation stage may be economical for a long-lived controller. Report the expected reuse count or duration instead of presenting one phase's improvement as an unconditional system-wide gain. That accounting connects optimization choices to the language's actual deployment pattern.

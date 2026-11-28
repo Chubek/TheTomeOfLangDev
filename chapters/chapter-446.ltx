@@ -1,0 +1,91 @@
+% Source: dsl-with-comptime-metaprog.txt
+% Source: funprog-for-dsl.txt
+% Source: dsls-in-action-debasish-ghosh-.txt
+% Compile-Time Metaprogramming and Hygienic DSL Blocks
+
+\section{Place Translation at an Explicit Phase Boundary}\label{sec:dsl-446-metaprogramming}
+
+Compile-time metaprogramming executes a translator while the surrounding program is being compiled. A DSL block can supply text in a specialized notation to that translator, which returns host-language syntax. Tratt's Converge account combines this mechanism with source information and hygiene support. This differs from an ordinary internal DSL whose programs are already valid host expressions. The block owns a specialized notation even though its translation participates in the host compilation process. Embedding location and syntax ownership are therefore separate dimensions.
+
+Consider an illustrative block \texttt{repeat 3: emit value}. Its translator can construct host syntax containing a loop and a call. The translation does not itself emit the runtime value. Confusing these phases can move effects into compilation or accidentally require a runtime input while building syntax. State which values are available to the translator, which are lifted as literals, and which remain host expressions in the generated program. The block's semantics must describe its runtime observations independently of its chosen expansion.
+
+\section{Preserve Binding Rather Than Copying Spellings}
+
+Hygiene prevents unintended capture between generated bindings and surrounding code. A translator may introduce a loop variable called \texttt{index}, while the user's surrounding program already binds that spelling. Merely choosing an unusual prefix reduces collision probability but does not establish a binding guarantee. Represent introduced bindings by fresh identities and ensure their generated references point to those identities. Spliced user expressions should preserve the bindings intended at their original occurrence unless the language explicitly specifies a capture operation.
+
+Tratt shows both the usefulness of fresh renaming in quasiquotation and the difficulty of assembling larger DSL translations from communicating fragments. Independently hygienic fragments still need a deliberate mechanism to share generated bindings. Passing a binding identity between translator components is safer than reconstructing a reference from its printed name. An escape hatch that disables hygiene can be necessary in a particular design, but its effect must be localized and reviewed. The claim is prevention of unintended binding capture, not proof that the generated algorithm is correct.
+
+\begin{center}
+\begin{tabular}{lp{0.30\linewidth}p{0.35\linewidth}}
+\hline
+Entity & Intended phase or scope & Common mistake \\
+\hline
+Translator counter & Compile time & Runtime value requested too early \\
+Generated loop binding & Introduced host scope & Captures user variable by spelling \\
+Spliced user expression & Original lexical context & Resolves in translator environment \\
+Lifted literal & Generated runtime constant & Confused with executable syntax \\
+\hline
+\end{tabular}
+\end{center}
+
+\section{Retain Both User and Translator Origins}
+
+A generated expression can originate in a user's DSL clause and in a translator template. Preserve both where useful. The domain author needs the location of the offending clause, while the language maintainer may need the expansion rule responsible for it. Tratt's source-information design explicitly supports relationships to multiple origins. A single location at the beginning of a block is better than no location, but remains weak for a large block containing many independent rules.
+
+\Cref{fig:visual-446} separates the DSL reader, generated host syntax, and later runtime execution. Attach provenance during translation and propagate it through host compilation. A runtime error should not become untraceable merely because an optimizer combined several generated expressions. An origin relation can include multiple contributing nodes; it need not claim that every instruction belongs uniquely to one source token. Keep source snapshot information alongside coordinates so an error from an old compiled artifact is not projected onto a newer, unrelated document.
+
+% Explanatory visual
+\begin{figure}[htbp]
+\centering
+\begin{tikzpicture}[tome diagram]
+\node[tome box] (d) at (0,0) {DSL block and spans};
+\node[tome box dark] (t) at (0,-1.5) {Compile-time translator};
+\node[tome box] (h) at (4,-1.5) {Hygienic host syntax};
+\node[tome box accent] (r) at (4,0) {Runtime execution};
+\draw[tome arrow] (d) -- (t);
+\draw[tome arrow] (t) -- (h);
+\draw[tome arrow] (h) -- (r);
+\end{tikzpicture}
+\caption{The translator constructs syntax at compilation. Binding identities and origin information must survive into the host program and its runtime diagnostics.}
+\label{fig:visual-446}
+\end{figure}
+
+% Annotated walkthrough
+\section{Expand a Repetition With a Fresh Binding}
+
+The pseudocode is a conceptual syntax API, not literal Converge syntax. Assume the repeat count is a compile-time nonnegative integer and the body is a user expression whose lexical bindings are already identified. The loop count is fixed, but the body executes once per iteration at runtime. No translator-time evaluation of the body is permitted. The generated loop variable is private and inaccessible to user code in this deliberately small language.
+
+\begin{verbatim}
+translate_repeat(block, lexical_context):
+    parsed := parse_repeat(block.text, block.source_ranges)
+    require parsed.count is nonnegative_integer_literal
+    body := parse_host_expression(parsed.body, lexical_context)
+    counter := fresh_binding("index")
+    loop := HostLoop(
+        binding=counter,
+        lower=Literal(0), upper_exclusive=Literal(parsed.count),
+        body=splice_preserving_bindings(body))
+    attach_origins(loop, [parsed.origin, translator_rule_origin])
+    return loop
+
+# Surrounding binding "index" must remain independent.
+# With count 3, an effectful body runs exactly three times.
+\end{verbatim}
+
+Place the block inside a host scope where \texttt{index} has value forty. Let the body append that value to a log. The output must contain forty three times, and the surrounding variable must remain forty. A text-substitution expansion may instead append zero, one, two or overwrite the outer variable. This fixture detects capture and phase errors simultaneously. A separate zero-count fixture ensures the body is not evaluated during translation or eagerly evaluated once before entering the generated loop.
+
+\section{Keep Compile-Time Dependencies Reproducible}
+
+A translator that reads files, environment variables, or network services introduces build dependencies. Identify those inputs and include them in invalidation and reproducibility rules. Otherwise identical source can produce different host syntax without an explainable source change. Compile-time execution also consumes resources and can fail independently of the generated program. A malformed block should produce a domain diagnostic, while an internal translator exception should be identified as an implementation failure with useful maintainer context.
+
+Staging can improve runtime performance by resolving stable structure early, but expansion can increase compilation time and code size. Unrolling a repetition one million times is not automatically better than emitting a loop. Select expansion strategies according to target constraints and observable behavior. If the language promises exactly three runtime evaluations, an optimizer may replace them only under assumptions about purity, errors, and effects that preserve those observations. Hygiene controls binding, not evaluation multiplicity or scheduling.
+
+\section{Review the Expansion as a Small Compiler}
+
+A DSL block translator deserves the same contracts as another compiler frontend: accepted syntax, abstract representation, validation, semantic lowering, origin mapping, and target assumptions. Test these layers separately enough to localize failures. A host compiler accepting the expansion establishes that the generated syntax is valid under that host's rules. It does not establish that a user expression was evaluated the intended number of times or in the intended lexical environment. Use explicit side-effect and shadowing fixtures for those properties.
+
+Composition makes hygiene harder. If a repetition body contains another DSL block, the outer translator must preserve the inner block's lexical context and source origins. If fragments deliberately communicate through a generated temporary, pass the temporary's binding identity through the translation interface. Replacing that mechanism with a shared string name can work in simple tests and fail after a user introduces the same name. Also test imports and qualified references, where a fresh local variable alone does not capture the full binding relationship.
+
+Finally, document the boundary between supported host expressions and specialized syntax. A block that accepts arbitrary host expressions inherits their runtime effects and errors, even when the block itself is carefully checked. Restricting that interface may permit stronger guarantees but reduces convenience. The useful design is one whose phase boundaries, binding guarantees, and diagnostic provenance are precise enough that an author can predict what executes when, and a maintainer can explain a failure without asking the author to understand every generated host construct.
+
+A translator also needs a policy for literal size and expansion limits. A syntactically valid repeat count can be too large for a target loop bound or for an unrolling strategy. Report a supported-range error at the original count rather than overflowing a translator integer or exhausting memory while constructing syntax. If the implementation falls back from unrolling to a loop, verify that the fallback preserves evaluation count and exception order. This is a target and resource decision below the domain semantics, and its diagnostic should explain the relevant limit without exposing arbitrary internal AST allocation details.

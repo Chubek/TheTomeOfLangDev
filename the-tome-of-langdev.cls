@@ -552,7 +552,8 @@
 \setlength{\bibhang}{1.5em}
 \renewcommand*{\bibfont}{\small}
 
-\RequirePackage[xindy]{imakeidx}
+% Let the build driver run xindy against the files in its output directory.
+\RequirePackage[xindy,noautomatic]{imakeidx}
 \makeindex[columns=2, title=Index of Names and Subjects]
 \indexsetup{othercode={\small\raggedright\setlength{\columnsep}{8mm}}}
 

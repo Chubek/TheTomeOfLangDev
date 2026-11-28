@@ -1,0 +1,90 @@
+% Source: dsls-in-action-debasish-ghosh-.txt
+% Source: funprog-for-dsl.txt
+% Source: programming-dsls-in-kotlin-venkat-subramaniam-.txt
+% Internal DSLs and Host-Language Embedding
+
+\section{Borrow a Host Without Borrowing Every Assumption}\label{sec:dsl-434-internal}
+
+An internal DSL expresses domain programs as valid programs in a host language. Function application, operators, lambdas, and receiver conventions supply its notation. The host compiler performs parsing and some validation, but domain semantics still needs a definition. A Kotlin-shaped builder such as \texttt{route("backup") \{ retry(3) \}} can describe a route without sending any traffic. Alternatively, its calls could configure a live router immediately. The visible syntax does not decide when effects occur or what happens if construction fails halfway through.
+
+The supplied treatments by Ghosh and Subramaniam show how host facilities can support a focused vocabulary. Their usefulness depends on the boundary around that vocabulary. Domain authors may inherit useful expressions, abstraction, and tooling, but also overload resolution, receiver lookup, exceptions, and unrestricted host calls. Decide whether the intended author is already a host-language programmer. A notation that is obvious to an experienced developer can be puzzling to someone who understands routing but has never encountered an implicit receiver or a trailing lambda.
+
+\section{Distinguish Construction From Execution}
+
+A shallow embedding represents terms directly by their meanings, such as functions that transform an input stream. A deep embedding constructs a representation that another operation interprets, analyzes, or compiles. This distinction is independent of fluency. Both \texttt{retry(3)} and a more elaborate sentence-like call can either run an action or construct a node. A deep representation usually makes global validation easier, while a shallow one can reuse host execution more directly. Neither is universally simpler once diagnostics and alternative backends are considered.
+
+For the route language, construct an immutable model containing a destination, a retry limit, and a timeout. Keep network effects outside the builder. This permits rejecting a negative timeout before any route is installed and comparing configurations before deployment. If the builder supports host loops, the resulting model may contain repeated route entries without preserving the loop itself. That is acceptable when the language defines the constructed model as its program. It is insufficient if later analysis must reason about the host computation that produced that model.
+
+\begin{center}
+\begin{tabular}{lp{0.30\linewidth}p{0.35\linewidth}}
+\hline
+Embedding & Representation & Consequence \\
+\hline
+Shallow & Domain meaning directly & New execution observer may be difficult \\
+Deep & Domain syntax or model & Traversal and validation become explicit \\
+Immediate builder & Mutated live service & Failure can leave partial effects \\
+Deferred builder & Private candidate model & Publication can follow whole-model checks \\
+\hline
+\end{tabular}
+\end{center}
+
+\section{Control Context and Receiver Visibility}
+
+Nested builders often create several implicit contexts. Inside a route's retry policy, should \texttt{timeout} configure the retry attempt or the enclosing route? Distinct receiver types and clearly named operations reduce ambiguity. Kotlin's DSL marker mechanism can restrict implicit access between marked receivers, but it does not establish every domain invariant or prohibit explicit access through a retained reference. A scope convenience is not a security boundary. Required fields, cross-route relationships, and quantities read from files may still require explicit validation.
+
+\Cref{fig:visual-434} separates host evaluation from model publication. This separation also makes error handling comprehensible. A host exception during construction discards a private candidate; a domain error reports a missing destination against that candidate; installation errors belong to another protocol. Avoid exposing a mutable builder that can be reused after publication. Otherwise an ostensibly immutable program can change underneath a validator or evaluator, invalidating facts that were true when the configuration was accepted.
+
+% Explanatory visual
+\begin{figure}[htbp]
+\centering
+\begin{tikzpicture}[tome diagram]
+\node[tome box] (h) at (0,0) {Host expression};
+\node[tome box dark] (b) at (0,-1.4) {Private builder};
+\node[tome box] (v) at (4,-1.4) {Domain validation};
+\node[tome box accent] (m) at (4,0) {Immutable route model};
+\draw[tome arrow] (h) -- (b);
+\draw[tome arrow] (b) -- (v);
+\draw[tome arrow] (v) -- (m);
+\end{tikzpicture}
+\caption{Host evaluation constructs a candidate. Domain validation controls publication of the model, before any installation effects occur.}
+\label{fig:visual-434}
+\end{figure}
+
+% Annotated walkthrough
+\section{Build a Route Through a Private Candidate}
+
+Assume a builder is local to one construction call, setters record values, and \texttt{freeze} copies all mutable collections. The API permits setting a field once; a repeated setter is an error, rather than silently taking the last value. This is one useful policy for configuration review, although an explicitly documented override model can also be coherent. The key requirement is that the behavior follows the domain contract and does not depend on a collection's accidental update rule.
+
+\begin{verbatim}
+route(name, block):
+    candidate := new_private_route_builder(name)
+    block(candidate)                 # Ordinary host evaluation.
+    require_set_once(candidate.destination)
+    require candidate.retry_count >= 0
+    require candidate.timeout > duration(0)
+    require valid_destination(candidate.destination)
+    model := freeze(candidate)       # Copy, do not expose lists.
+    invalidate_builder(candidate)
+    return model
+
+install_all(routes):
+    require unique_names(routes)
+    plan := validate_and_plan(routes)
+    return apply_with_explicit_failure_protocol(plan)
+\end{verbatim}
+
+A route with retry count three and timeout two seconds yields a model even when the network is unavailable. A route with retry count minus one yields a domain error and no installation attempt. Construct two individually valid routes with the same name to exercise the whole-program check. Testing only builder setters would miss that conflict. Also retain a builder reference from the lambda in a negative fixture; a subsequent mutation must fail or affect only discarded private state, never the published model.
+
+\section{Evaluate the Cost of Host Leakage}
+
+An internal DSL benefits from host refactoring, testing frameworks, dependency management, and familiar abstractions. These are substantial savings when its authors already work in that environment. Costs appear when diagnostics refer to host machinery rather than domain concepts, when host upgrades change overload selection, or when a declaration can execute an expensive host computation before validation begins. Document which host behaviors form part of the supported authoring interface and which uses are outside the language contract.
+
+Externalizing the same syntax as a script does not turn it into an external DSL. If a host compiler still accepts the script and it can call arbitrary host APIs, its execution properties remain those of a host program. A genuine external frontend could instead parse a smaller notation into the same immutable route model. That is often a useful evolution path: retain the semantic core while changing how programs are authored. Make the decision on author needs, analyzability, and operational constraints, rather than on whether one sample fits on fewer lines.
+
+\section{Treat Reusable Host Abstractions as Authoring Features}
+
+An internal DSL often gains much of its value from ordinary host abstraction. An author can write a function constructing several related routes or use a loop over a known service list. Decide which resulting facts the language must retain. If the function merely constructs models, a diagnostic can identify the resulting route and its supplied origin metadata without retaining the function's full execution history. If users expect debugging at the abstraction call site, the builder needs an origin protocol rather than only a final object graph.
+
+For example, a helper creates primary and backup routes with a shared timeout. Changing the helper affects both models. A validator should still report a destination conflict against the relevant route instances, and an explanation should make the shared origin visible where possible. An external notation might instead represent this reuse as an explicit template declaration with parameters. The two systems can generate identical route models while offering different source-level explanations. Choose the authoring contract intentionally rather than assuming model equivalence implies equal tooling behavior.
+
+Host upgrades also require compatibility fixtures. A newly introduced overload or extension function can alter how a formerly accepted expression resolves. Compile a maintained corpus against supported host versions, including ambiguous-looking receiver cases and calls using reusable helpers. Keep public builder APIs small enough that their intended use can be documented and tested. This maintenance work is part of borrowing the host: reusing its parser and compiler reduces infrastructure effort, while changes to its type and binding rules can still affect the embedded language. A deliberate interface makes those inherited dependencies manageable and visible.
