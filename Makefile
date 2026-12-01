@@ -29,6 +29,8 @@ PDF     := $(BUILD_DIR)/$(MAIN).pdf
 BIB     := references.bib
 SUPPORT := $(wildcard support/*.sty)
 CHAPTERS := $(wildcard chapters/*.ltx)
+AUROCKS := tome-aurocks.ltx $(wildcard aurocks/chapters/*.ltx) \
+           aurocks/DESIGN.md aurocks/README.md
 
 ## Default engine
 LATEXMK := latexmk
@@ -36,7 +38,7 @@ ENGINE  := -lualatex
 
 all: pdf
 
-pdf $(PDF): $(LTX) $(EXTENSIONS) $(CLASS) $(SUPPORT) $(CHAPTERS) $(BIB) .latexmkrc
+pdf $(PDF): $(LTX) $(EXTENSIONS) $(CLASS) $(SUPPORT) $(CHAPTERS) $(AUROCKS) $(BIB) .latexmkrc
 	$(LATEXMK) $(ENGINE) $(LTX)
 
 xelatex:
