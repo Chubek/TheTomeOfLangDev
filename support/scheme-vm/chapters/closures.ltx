@@ -1,0 +1,87 @@
+\section{Resolve Names Before Running the Program}
+
+\Cref{ch:names-binding,ch:scoping} distinguish the text that introduces
+a binding from the context in which its value is used. The compiler
+applies that distinction before generating instructions. Each function
+is compiled with an ordered list of lexical names. A function's
+parameters appear first and the inherited names come after them.
+At run time the corresponding slots have the same order:
+\[
+  [p_0,\ldots,p_{a-1}, c_0,\ldots,c_{k-1}].
+\]
+Here $p_i$ is an argument and $c_j$ is a captured value. The compiler
+looks up a symbol by searching from the start of the list. An innermost
+binding therefore wins over a shadowed name farther to the right.
+
+In \path{compiler.scm}, \texttt{slot-map} pairs the names with indices.
+A reference to a lexical name emits \texttt{local} and its index. If a
+name is absent from the lexical list, the compiler consults a separate
+map of top-level names to function IDs and emits \texttt{global}. If
+both lookups fail, compilation fails. Global IDs are assigned before
+any body is compiled. Entry has ID zero and top-level definitions
+occupy the next IDs in source order; nested lambdas use the remaining
+IDs. Recursion consequently needs no cyclic local environment: a call
+can load another global procedure even if its body was compiled later.
+
+\section{A Function ID Is Only Half a Procedure}
+
+The returned procedure from \verb|(make-step 3)| consists of the ID of
+the lambda and the vector \verb|#(3)|. Calling it with 9 supplies a
+frame with slots \verb|#(9 3)|:
+
+\begin{center}
+\begin{tabular}{rlll}
+\hline
+Index & Name & Source & Value \\
+\hline
+0 & \texttt{x} & argument & 9 \\
+1 & \texttt{delta} & captured slot & 3 \\
+\hline
+\end{tabular}
+\end{center}
+
+Inside that body the compiler emits \verb|(local 0)|, \verb|(local 1)|,
+\verb|(add)| and \verb|(return)|. Neither \texttt{x} nor
+\texttt{delta} is needed in the executable representation. A second
+call to \texttt{make-step} produces the same function ID with different
+captured data. Reusing the code does not reuse the environment.
+
+\texttt{close} captures all the enclosing function's slots in order.
+The VM can keep a reference to its slot vector because no instruction
+mutates it. The C backend copies the slots into owned storage: its
+arguments can be overwritten by a tail call or disappear at return.
+These are different ownership strategies implementing the same
+abstract operation, a snapshot of immutable values at lambda creation.
+Capturing a procedure copies the procedure value, including its
+reference to its own captures; it need not recursively copy them.
+
+\section{Shadowing and Simultaneous Binding}
+
+Consider this example, which returns 13:
+
+\begin{verbatim}
+(let ((x 10))
+  (let ((x 99)
+        (f (lambda (y) (+ x y))))
+    (f 3)))
+\end{verbatim}
+
+The inner \texttt{let} is compiled as a call to a lambda with
+parameters \texttt{x} and \texttt{f}. Both argument expressions
+compile in the outer scope. The lambda supplied as the value of
+\texttt{f} therefore captures 10, whereas a reference to \texttt{x}
+in the inner body would see 99. A compiler that extends the inner
+environment before compiling the initializers has silently implemented
+the wrong binding construct.
+
+Capturing all visible slots also retains some values that never appear
+in the lambda's body, including inaccessible shadowed slots. This
+provides a particularly simple layout invariant: the enclosing slot
+vector is already in precisely the order that \texttt{close} needs.
+The optimization to free-variable capture would replace that rule with
+a per-lambda list of parent indices and a new name-to-index map for the
+callee. For nested lambdas the free-variable analysis must include
+names needed to construct a nested closure as well as immediate loads.
+For example, the middle function in
+\verb|(lambda (x) (lambda () (lambda () x)))| has to transport
+\texttt{x} even though it never reads it as an ordinary expression.

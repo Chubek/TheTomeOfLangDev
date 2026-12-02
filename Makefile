@@ -31,6 +31,8 @@ SUPPORT := $(wildcard support/*.sty)
 CHAPTERS := $(wildcard chapters/*.ltx)
 AUROCKS := tome-aurocks.ltx $(wildcard aurocks/chapters/*.ltx) \
            aurocks/DESIGN.md aurocks/README.md
+COMPILER_APPENDICES := tome-qsynth.ltx tome-scheme-vm.ltx \
+                       $(wildcard qsynth/chapters/*.ltx support/scheme-vm/chapters/*.ltx)
 
 ## Default engine
 LATEXMK := latexmk
@@ -38,7 +40,7 @@ ENGINE  := -lualatex
 
 all: pdf
 
-pdf $(PDF): $(LTX) $(EXTENSIONS) $(CLASS) $(SUPPORT) $(CHAPTERS) $(AUROCKS) $(BIB) .latexmkrc
+pdf $(PDF): $(LTX) $(EXTENSIONS) $(CLASS) $(SUPPORT) $(CHAPTERS) $(AUROCKS) $(COMPILER_APPENDICES) $(BIB) .latexmkrc
 	$(LATEXMK) $(ENGINE) $(LTX)
 
 xelatex:

@@ -1,0 +1,88 @@
+\section{Translate the Stack Map Into Storage Locations}
+
+\path{emit-c.scm} emits one C function per bytecode function. A
+reachable instruction has a verified incoming height. For an
+instruction at height $h$, the next push writes to
+\verb|stack[h]|, a binary operation replaces slots $h-2$ and
+$h-1$ with its result at $h-2$, and a conditional reads
+\verb|stack[h-1]|. A drop emits no statement; its successor's
+smaller height ensures that the abandoned slot is never read as
+part of the operand stack. Assembled branch targets become C
+labels. At a join, both predecessors agree on the incoming
+height, so the value they computed occupies the same C array
+element even if the computations differ.
+
+The step procedure in the running example has a particularly
+short translation. With the unused-parameter casts omitted, its
+generated C is:
+
+\begin{verbatim}
+static Value f_4(Invocation *frame, const Closure *self)
+{
+    Value stack[2];
+    stack[0] = frame->arguments[0];
+    stack[1] = self->captures[0];
+    stack[0] = binary(OP_add, stack[0], stack[1]);
+    return stack[0];
+}
+\end{verbatim}
+
+The emitted function body contains neither a program counter
+nor an opcode-dispatch loop. Procedure calls still select a body
+indirectly from a function ID. This is dynamic dispatch on a
+first-class value and does not entail bytecode dispatch. Guest
+identifiers never become C identifiers: function and label names
+are constructed from numeric IDs, and loads use numeric offsets.
+
+\section{Implement the Call Convention in the Runtime}
+
+In \path{runtime.h}, a guest value is a tag and a union. A
+closure records the function ID, arity, and the length and
+address of its capture array. A top-level closure is static
+because it has no local captures. To create a nested closure,
+the runtime copies the current arguments followed by the
+current closure's captures into a heap allocation. It cannot
+point into \texttt{Invocation}: a tail transfer overwrites its
+arguments, and a return ends its lifetime. This runtime records
+all such allocations in a chain and releases them at program
+exit, including on a guest error.
+
+For \verb|(call n)|, the emitter passes a pointer to the
+already evaluated arguments in the operand array to
+\texttt{invoke}. The operator is just before them, at index
+$h-n-1$, and that index receives the result on return.
+The runtime checks tag and arity before copying the arguments.
+When $n=0$, the emitter passes a null pointer because no
+argument is read.
+
+The \texttt{invoke} loop is a trampoline. It calls a body
+and inspects the invocation record when that body returns.
+An ordinary result has no pending next body. A tail transfer
+uses \texttt{schedule} to copy the new arguments into the
+same record and set the next closure. The dummy C return value
+is ignored when a next closure is present. The trampoline then
+enters that closure with the same C invocation depth. This
+works at any C optimization level; the compiler need not
+perform tail-call optimization. An ordinary call creates another
+\texttt{invoke} activation because the generated caller must
+eventually resume.
+
+\section{Do Not Borrow the C Rules for Guest Arithmetic}
+
+Generated integer literals use unsigned 32-bit words. Arithmetic
+uses explicit unsigned 64-bit intermediates, then converts the
+result to \verb|uint32_t|. Integer conversion to that type
+keeps the low 32 bits. Even unsigned underflow in the
+intermediate subtraction is harmless: subtracting modulo
+$2^{64}$ and reducing to $2^{32}$ gives the same low word.
+The runtime decodes the signed value in an \verb|int64_t|
+for printing and \texttt{<}, avoiding signed overflow or an
+out-of-range unsigned-to-signed 32-bit cast.
+
+Code generation also makes evaluation order explicit. The
+values passed to \texttt{binary} are stack reads; all guest
+computation that produced them has already happened in
+preceding C statements. Writing a guest primitive as
+\verb|binary(op, eval(left), eval(right))| would let C choose
+which evaluation happens first, potentially reporting a
+different guest error.
