@@ -1,0 +1,162 @@
+\section{A Target That Can Be Read}
+
+The codegen block specifies a target called \texttt{TillyZStack} version 1.
+It is a textual bytecode, not a binary object format. The header is
+\texttt{tillyz-stack 1}, followed by a slot count, zero or more feature
+records, a \texttt{code} section, and a \texttt{spans} side table. The
+instructions are one per line. Labels are \texttt{L0}, \texttt{L1}, and so on,
+allocated in emission order and written with a trailing colon.
+
+The format is intentionally plain. A reader can inspect a compiled program
+without a disassembler, diff two programs with ordinary tools, and compare a
+program produced by the evaluator's test harness with one produced by a
+different frontend. The format is deterministic: no timestamps, addresses,
+hash-map iteration order, or host-specific integer widths appear in the output.
+Features are sorted by name; labels are numbered by emission order; integer
+literals are written in canonical decimal.
+
+\begin{verbatim}
+tillyz-stack 1
+slots 1
+code
+  PUSH_INT 2
+  STORE 0
+  LOAD 0
+  PUSH_INT 3
+  ADD
+  SET_RESULT
+  HALT
+spans
+0 <source>:1:9-1:10
+1 <source>:1:1-1:11
+...
+\end{verbatim}
+
+The listing is the complete compiled form of \texttt{let x = 2; x + 3;}. The
+side table maps instruction indices to source ranges. It is not needed to
+execute the program, but it is what lets a trap point back to the division
+expression rather than to the bytecode offset. Keeping the table separate means
+the executable text stays readable and a consumer that does not care about
+provenance can ignore it.
+
+\section{The Instruction Set}
+
+\begin{center}
+\begin{tabular}{lll}
+\hline
+Instruction & Stack effect & Meaning \\
+\hline
+\texttt{PUSH\_INT n} & $+1$ & push integer $n$ \\
+\texttt{PUSH\_BOOL b} & $+1$ & push \texttt{true} or \texttt{false} \\
+\texttt{LOAD s} & $+1$ & push \texttt{slots[s]} \\
+\texttt{STORE s} & $-1$ & pop into \texttt{slots[s]} \\
+\texttt{POS}, \texttt{NEG}, \texttt{NOT} & $0$ & unary operation \\
+\texttt{ADD}, \texttt{SUB}, \texttt{MUL} & $-1$ & arithmetic \\
+\texttt{IDIV}, \texttt{MOD} & $-1$ & division; trap on zero \\
+\texttt{EQ}, \texttt{NE}, \texttt{LT}, \texttt{LE}, \texttt{GT}, \texttt{GE} & $-1$ & comparison \\
+\texttt{JUMP L} & $0$ & branch to label \\
+\texttt{JUMP\_IF\_FALSE L} & $-1$ & pop Bool, branch when false \\
+\texttt{JUMP\_IF\_TRUE L} & $-1$ & pop Bool, branch when true \\
+\texttt{POP} & $-1$ & discard one value \\
+\texttt{SET\_RESULT} & $-1$ & pop into the result register \\
+\texttt{HALT} & $0$ & return the result register \\
+\hline
+\end{tabular}
+\par\smallskip
+{\small The stack effect is the verifier's only type information. Operand types
+are checked by the shared static pass; the bytecode verifier checks shape and
+join consistency.}
+\end{center}
+
+The lowering is syntax-directed. A definition lowers its initializer and
+stores it. A top-level expression statement lowers the expression and emits
+\texttt{SET\_RESULT}; the same statement inside a block lowers the expression
+and emits \texttt{POP}. An assignment lowers the right-hand side and stores it
+in the target's resolved slot. A conditional allocates two fresh labels,
+branches on the condition, lowers the true arm, jumps over the false arm, and
+places the false arm after the otherwise label. A loop places a head label
+before the condition, branches to a done label on false, lowers the body, and
+jumps back to the head.
+
+The short-circuit operators lower to branches rather than to eager
+instructions. For conjunction, the left operand is lowered, then
+\texttt{JUMP\_IF\_FALSE} skips the right operand and pushes \texttt{false}.
+For disjunction, \texttt{JUMP\_IF\_TRUE} skips the right operand and pushes
+\texttt{true}. The bytecode therefore preserves the trap-avoidance property of
+the evaluator. It is not an optimization pass that could be removed without
+changing meaning.
+
+\section{Verification Before Execution}
+
+The verifier computes the operand-stack height at every reachable instruction.
+The entry height is zero. Each instruction has a fixed effect. At a jump, the
+height after the jump must equal the height already recorded at the target
+label. At a fallthrough, the height after the instruction must equal the
+height already recorded at the next instruction. A mismatch is an error; so is
+a fallthrough past the end of the code, an unknown label, an unknown opcode,
+an invalid slot index, or a stack underflow.
+
+\begin{verbatim}
+verify:
+    heights[0] = 0; work = [0]
+    while pc = work.pop:
+        after = heights[pc] + effect(instructions[pc])
+        if after < 0: error
+        if jump target:
+            require heights[target] == after, or record it
+        else:
+            require heights[pc + 1] == after, or record it
+\end{verbatim}
+
+The verifier does not check that a \texttt{LOAD} names an initialized slot,
+that a \texttt{JUMP\_IF\_FALSE} consumes a boolean, or that \texttt{ADD}
+consumes two integers. Those facts are guaranteed by the checker for a
+well-formed frontend. The verifier is a second line of defense against a
+malformed instruction sequence, not a replacement for the type system. A
+consumer that accepts bytecode from an untrusted producer would need a richer
+verifier that tracks slot initialization and operand types; the reference
+implementation states that boundary rather than pretending the current check
+is complete.
+
+\section{Execution and Equivalence}
+
+The virtual machine is a loop over the instruction array. It keeps an operand
+stack, a slot array, and a result register. \texttt{PUSH} appends;
+\texttt{STORE}, \texttt{POP}, and \texttt{SET\_RESULT} pop; arithmetic pops the
+right operand first and then the left; \texttt{JUMP\_IF} pops a boolean and
+either advances or branches. \texttt{HALT} returns the result register. A trap
+uses the side-table span for the current instruction.
+
+Two executions are compared in the appendix's test script. Every reference
+case is evaluated directly and then compiled and run on the VM. The expected
+strings match. This is not a proof of compiler correctness. It is a
+differential test over the cases the specification itself names, plus the
+error cases and the generated-frontend round trip. A larger implementation
+would add property-based tests over generated programs and a translation
+validator that relates the evaluator and the bytecode instruction by
+instruction. \Cref{ch:translation-validation} develops that stronger
+obligation.
+
+\section{What the Target Does Not Promise}
+
+The bytecode is not a stable ABI. The instruction names, header, and span
+format are part of the specification, but a future version may add
+instructions, change the verifier, or introduce a binary container. What is
+stable is the checked tree and the manifest schema in
+\Cref{app:xenusynth-sdk}. A tool that wants to consume a compiled program
+should read the manifest's profile name and target version before assuming a
+particular instruction set.
+
+The target also does not promise optimization. It lowers every expression
+directly, including redundant loads and stores. A peephole pass, a register
+allocator, or a stack-to-register lowering would be an extension with its own
+correctness argument. The reference implementation keeps the lowering
+transparent so that a reader can compare the evaluator, the bytecode, and the
+source without an optimizer between them.
+
+Finally, the target does not promise that every well-typed source program
+terminates. A loop may run forever; the VM has no fuel counter. That is a
+semantic choice inherited from the active profile, not an omission in the
+bytecode. The Hoare block can state a total-correctness obligation with a rank
+function, but the VM does not enforce it. The two artifacts remain separate:
+execution is concrete, verification is symbolic.

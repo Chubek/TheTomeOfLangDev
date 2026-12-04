@@ -31,8 +31,12 @@ SUPPORT := $(wildcard support/*.sty)
 CHAPTERS := $(wildcard chapters/*.ltx)
 AUROCKS := tome-aurocks.ltx $(wildcard aurocks/chapters/*.ltx) \
            aurocks/DESIGN.md aurocks/README.md
-COMPILER_APPENDICES := tome-qsynth.ltx tome-scheme-vm.ltx \
-                       $(wildcard qsynth/chapters/*.ltx support/scheme-vm/chapters/*.ltx)
+COMPILER_APPENDICES := tome-qsynth.ltx tome-scheme-vm.ltx tome-xenusynth.ltx \
+                       $(wildcard qsynth/chapters/*.ltx support/scheme-vm/chapters/*.ltx) \
+                       $(wildcard xenusynth/chapters/*.ltx) \
+                       xenusynth/README.md \
+                       $(shell find xenusynth/src -name '*.cr') \
+                       $(wildcard xenusynth/examples/*.xns)
 
 ## Default engine
 LATEXMK := latexmk

@@ -1,0 +1,187 @@
+\section{Three Descriptions of One Meaning}
+
+The TillyZ specimen contains a denotational block, an action-semantics block,
+and a Hoare block. They are not three alternative implementations that must be
+kept in sync by hand. They are three descriptions at different levels of
+abstraction. The denotational block is a compositional state-transformer
+semantics in the style of \Cref{ch:denotational}. The action block is an
+action notation specialized to the same profile, in the style of
+\Cref{ch:action-semantics}. The Hoare block is a weakest-precondition account
+of safety and normal termination, in the style of \Cref{ch:axiomatic}. The
+evaluator is an executable reference that follows the same state model.
+
+The common vocabulary is fixed in the \texttt{semantic primitives} block.
+There is one value domain, \texttt{Int | Bool | Unit}; one initial state with
+all resolved slots uninitialized and the result cell set to \texttt{Unit}; a
+function from a node to its resolved slot; and a primitive operation for each
+active operator. Every formalism applies that vocabulary independently. The
+primitives block does not define an interpreter, and the Hoare rules do not
+call the denotational equations.
+
+\section{The Denotational Shape}
+
+The denotational block writes expressions as functions from a state to an
+outcome:
+
+\begin{verbatim}
+E[LiteralExpression(lit)](s) = Ok(literal_value(lit))
+E[VariableExpression(v)](s) = Ok(s.slots[slot(v)])
+E[BinaryExpression(op,a,b)](s) =
+    let! x = E[a](s); let! y = E[b](s); primitive(op,[x,y],span(node))
+\end{verbatim}
+
+The outcome type is \texttt{bottom | Trap(code, span) | Ok(value)}. The
+\texttt{let!} bind propagates a trap and leaves \texttt{bottom} at the bottom of
+the flat order. A statement denotes a state transformer. A block sequences its
+statements without deleting slots, because checked slot identifiers already
+encode lexical scope. A loop denotes a least fixed point:
+
+\begin{verbatim}
+S[LoopStatement(some(c),[],none,body)] =
+    lfp F where F(k)(s) =
+        let! b = E[c](s);
+        if b then (let! s2 = S[body](s); k(s2)) else Ok(s)
+\end{verbatim}
+
+The fixed point is the mathematical account of iteration. The evaluator uses a
+while loop, which is the operational counterpart for a deterministic language
+with traps. The two agree on terminating runs; the fixed point additionally
+gives a meaning to divergent runs in the flat domain. That agreement is not
+proved by the implementation. It is the kind of claim a reader should test
+against the small-step rules and the reference cases.
+
+\section{The Action Shape}
+
+The action block writes the same evaluation as actions. A functional action
+gives a transient value; an imperative action reads or writes a slot; a
+control action completes, escapes with a trap, or diverges. The distinctive
+construct is \emph{then} with a continuation:
+
+\begin{verbatim}
+evaluate BinaryExpression(op,a,b) =
+    (evaluate a and_then evaluate b)
+        then ((x,y) => apply(op,[x,y],span(node)))
+\end{verbatim}
+
+\texttt{and\_then} runs the left action and then the right, retaining both
+transient values. It is not parallel composition. \texttt{then} binds the
+transient result and runs a continuation in the updated store. An escape
+bypasses the continuation. The \texttt{choose} action performs only its
+selected branch, which is how short-circuit conjunction and disjunction avoid
+evaluating a division by zero on the skipped side.
+
+Action semantics is useful here because it makes the evaluation order explicit
+without committing to a particular abstract machine. The denotational
+equations also fix the order, but they do so through the nesting of
+\texttt{let!} bindings. The action block names the same facts with a different
+vocabulary. A reader who understands one can check the other.
+
+\section{The Executable Reference}
+
+The evaluator is small because the checker has already done the hard work. It
+allocates one slot per checked binding, initializes every slot to
+uninitialized, and walks the program items in order. A definition evaluates its
+initializer and stores the result in the binding's slot. A top-level expression
+statement replaces the result; an expression statement inside a block evaluates
+for effects and traps but discards its value. A conditional evaluates its
+condition and executes exactly one branch. A loop evaluates its condition
+before each iteration.
+
+\begin{verbatim}
+run checked(Program(items), resolution, _, _, slot_count):
+    result = Unit; allocate slot_count slots
+    for item in items, in order:
+        DirectiveItem(_) -> skip
+        DefinitionItem(d) -> execute_definition(d)
+        StatementItem(ExpressionStatement(e)) -> result = eval(e)
+        StatementItem(s) -> execute(s)
+    return result
+\end{verbatim}
+
+The value domain is arbitrary-precision signed integers, booleans, and
+\texttt{Unit}. This is a specification decision, not a property of the host
+language. \texttt{Int} is unbounded in the semantics; no machine-width overflow
+is observable. Division truncates toward zero and modulo satisfies
+$a - \operatorname{trunc}(a/b)\,b$. A zero divisor raises
+\texttt{E\_DIV\_ZERO} at the expression's span. There is no host
+\texttt{eval}, no filesystem access, and no foreign function call.
+
+Short-circuit evaluation is part of the meaning, not an optimization. In
+\texttt{false \&\& (1 / 0 == 0)}, the right operand is never evaluated, so no
+trap occurs and the result is \texttt{false}. In
+\texttt{true || (1 / 0 == 0)}, the right operand is skipped for the same
+reason, and the result is \texttt{true}. The checker still checks both
+operands, because a static type error in a skipped branch is still a static
+error. Execution order and checking order are deliberately different.
+
+\section{A Worked Evaluation}
+
+For \texttt{let x = 2; x + 3;}, the checker allocates slot zero for
+\texttt{x} and records the resolved slot on the binding and on the variable
+occurrence. The evaluator starts with slot zero uninitialized and the result
+cell at \texttt{Unit}. The definition evaluates the literal \texttt{2},
+stores it in slot zero, and leaves the result unchanged. The expression
+statement evaluates the variable, reads slot zero, evaluates the literal
+\texttt{3}, applies addition, and assigns \texttt{5} to the result. The
+program returns \texttt{5}.
+
+The order is visible in the bytecode in \Cref{app:xenusynth-bytecode}:
+\texttt{PUSH\_INT 2}, \texttt{STORE 0}, \texttt{LOAD 0}, \texttt{PUSH\_INT 3},
+\texttt{ADD}, \texttt{SET\_RESULT}, \texttt{HALT}. The evaluator and the
+bytecode are two executions of the same checked facts. A disagreement between
+them is a bug in one of the two consumers, not a difference in the language
+definition.
+
+\section{Hoare Triples Are Not an Evaluator}
+
+The Hoare block defines \texttt{Expr(e,s)} as a symbolic pair
+\texttt{(defined, value)} and gives weakest-precondition equations for each
+statement. A partial triple \texttt{\{P\} command \{Q\}} requires safety and the
+postcondition on normal termination; divergence is allowed. A total triple
+additionally requires termination, usually through a rank function on a loop
+invariant. The block explicitly says that an unproved obligation is
+\texttt{Unknown}, not a pass.
+
+That distinction matters for the implementation. The evaluator does not consult
+the Hoare block, and the Hoare block does not consult the evaluator's trap
+behavior except through the shared primitive definitions. A specification with
+only a Hoare block can still run because the evaluator is independent. But the
+run does not prove the triple. Conversely, a proved triple does not require the
+evaluator to exist. The two artifacts answer different questions: what does
+this program compute, and what may be asserted about it?
+
+\begin{center}
+\begin{tabular}{lll}
+\hline
+Formalism & Primary object & What it can justify \\
+\hline
+Denotational & State transformer & Compositional value and trap behavior \\
+Action & Action tree & Evaluation order and control flow \\
+Hoare & Predicate transformer & Safety and partial/total correctness \\
+Evaluator & Slot machine & Concrete result on a concrete input \\
+Bytecode & Instruction sequence & Reproducible execution and inspection \\
+\hline
+\end{tabular}
+\par\smallskip
+{\small No row replaces another. The reference implementation mechanizes the
+last two and validates the first three as contracts.}
+\end{center}
+
+\section{Limits of the Reference Runtime}
+
+The evaluator implements the active profile, not the reserved constructors.
+It has no closures, no heap objects, no exceptions beyond traps, and no
+concurrency. Those omissions are visible in the checker: a reserved form is
+rejected with \texttt{E\_UNSUPPORTED} rather than given an arbitrary
+interpretation. A reader who wants to extend the profile must extend the
+checker, the evaluator, and the bytecode writer together, or add a new backend
+that consumes the checked tree and states its own execution contract.
+
+The evaluator also assumes that the checker has rejected reads of
+uninitialized slots. If a malformed tree reaches it, it reports
+\texttt{E\_UNINITIALIZED} rather than returning a host default. That defensive
+check is not a substitute for the static pass; it is a guard against a bug in
+an extension. The same principle applies to type mismatches: the evaluator
+reports \texttt{E\_TYPE} if a value does not have the shape the checker
+promised. The reference implementation prefers a clear internal failure to a
+silently wrong result.

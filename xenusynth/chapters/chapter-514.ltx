@@ -1,0 +1,228 @@
+\section{The Smallest Useful SDK}
+
+An extension mechanism is only credible if an extension can be written without
+editing the core and tested with the same tools as the core. XenuSynth exposes
+five types for that purpose: \texttt{Block}, \texttt{Spec}, \texttt{Context},
+\texttt{BlockHandler}, and \texttt{Registry}. A handler declares a kind,
+receives the block that claims that kind, and may add diagnostics or raise a
+\texttt{XenuError}. The registry maps kinds to handlers. The command-line
+driver, the frontend, and the generated frontend all use the same registry.
+
+\begin{verbatim}
+abstract class BlockHandler
+  abstract def kind : String
+  abstract def validate(block : Block, spec : Spec, ctx : Context) : Nil
+  def process(block : Block, spec : Spec, ctx : Context) : Nil
+  end
+end
+
+class Registry
+  def self.register(handler : BlockHandler) : Nil
+  def self.handler(kind : String) : BlockHandler?
+  def self.validate(spec : Spec, ctx : Context) : Nil
+end
+\end{verbatim}
+
+The distinction between \texttt{validate} and \texttt{process} is deliberate.
+Validation is required and must be cheap enough to run on every check.
+Processing is optional and may produce artifacts, summaries, or side files.
+A handler that only validates a contract does not need to implement
+\texttt{process}. A handler that wants to emit a report can do so without
+changing the validation path.
+
+\section{Adding a Block: Coverage}
+
+The \texttt{coverage} extension is a complete example. It reads lines of the
+form \texttt{require Constructor} and checks each name against the absyn
+schema. The block is not part of the built-in vocabulary; registering it is the
+only coupling.
+
+\begin{verbatim}
+coverage for TillyZ
+{
+    require Program
+    require VariableDefinition
+    require ExpressionStatement
+}
+\end{verbatim}
+
+The handler is small enough to read in full:
+
+\begin{verbatim}
+class CoverageHandler < XenuSynth::SDK::BlockHandler
+  def kind : String
+    "coverage"
+  end
+
+  def validate(block : Block, spec : Spec, ctx : Context) : Nil
+    absyn = spec.block("absyn")
+    unless absyn
+      ctx.error("E_COVERAGE", "coverage needs an absyn block", block.span)
+      return
+    end
+    schema = Meta::SchemaReader.parse(absyn)
+    count = 0
+    block.body.lines.each do |line|
+      text = Meta::Text.strip_comment(line).strip
+      next if text.empty?
+      match = text.match(/\Arequire\s+([A-Za-z_][A-Za-z0-9_]*)\z/)
+      unless match
+        ctx.error("E_COVERAGE", "expected `require Constructor`", block.span)
+        next
+      end
+      name = match[1]
+      unless schema.constructor(name)
+        ctx.error("E_COVERAGE", "unknown constructor #{name}", block.span)
+      end
+      count += 1
+    end
+    if count == 0
+      ctx.error("E_COVERAGE", "coverage block requires no constructors", block.span)
+    end
+  end
+end
+\end{verbatim}
+
+The example is small but it exercises the whole extension path: a new kind, a
+new reader for that kind's body, access to another block through the
+\texttt{Spec}, diagnostics with spans, and registration. The check script
+appends the block to a copy of the TillyZ specification, runs
+\texttt{xenusynth check}, and then runs a source program through the same
+frontend. Nothing in the reader, parser, checker, or CLI knows about coverage.
+
+\section{Adding an Analysis}
+
+The second extension point is \texttt{Analyzer}. An analyzer receives a
+validated specification and a context, and runs after block validation. It does
+not own a block; it observes the whole specification. A linter that checks
+that every constructor named in the coverage block is reachable from the
+grammar's actions would be an analyzer. A dependency report that lists which
+blocks refer to which primitive operations would be another.
+
+\begin{verbatim}
+abstract class Analyzer
+  abstract def name : String
+  abstract def analyze(spec : Spec, ctx : Context) : Nil
+end
+
+XenuSynth::SDK::AnalyzerRegistry.register(MyAnalyzer.new)
+\end{verbatim}
+
+The analyzer registry is intentionally separate from the block registry. A
+block handler owns a kind; an analyzer owns a concern. Mixing the two would
+force every cross-cutting check to invent a block. The separation also makes it
+possible to enable an analyzer only for a particular command or profile,
+without changing the meaning of the file format.
+
+\section{Adding a Backend}
+
+A backend is not a block handler in the reference implementation, because the
+current code generator is tied to the active TillyZ profile. The honest
+extension point for a new target is the \texttt{Checked} value: it contains the
+program tree, the resolution table, the expression types, the features, and the
+slot descriptions. A new backend consumes \texttt{Checked} and emits whatever
+it wants. It must not re-resolve names or re-infer types; doing so would defeat
+the shared-pass invariant.
+
+The reference bytecode compiler is a model for such a backend. It is a class
+with a single public \texttt{compile} method, a private lowering method per
+node kind, and a small set of opcode maps. A C emitter, a WebAssembly emitter,
+or a tree-walking interpreter backend would follow the same shape. The SDK
+does not prescribe a target interface, because a target interface that fits
+both a stack machine and a register machine would be either vacuous or
+overfitted. It prescribes the input contract instead.
+
+\section{Interoperability: The Manifest}
+
+The \texttt{build} command writes a manifest with schema
+\texttt{xenusynth/spec@1}. The manifest contains the profile name, the source
+path, and every block with its kind, name, body, index, and source range. It
+does not contain a Crystal class, a host pointer, or a serialized AST. It is
+plain JSON and can be read by any language.
+
+\begin{verbatim}
+{
+  "schema": "xenusynth/spec@1",
+  "path": "xenusynth/examples/TillyZ.xns",
+  "name": "TillyZ",
+  "blocks": [
+    { "kind": "syntax", "name": "TillyZ", "body": "...", ... },
+    ...
+  ]
+}
+\end{verbatim}
+
+The generated driver embeds that manifest and a copy of the runtime source.
+It can be compiled without the original \texttt{.xns} file:
+
+\begin{verbatim}
+xenusynth build TillyZ.xns --out build/xenusynth/tillyz
+crystal build --release build/xenusynth/tillyz/tillyz.cr \
+  -o build/xenusynth/tillyz/tillyz
+printf '%s' 'let x = 2; x + 3;' | build/xenusynth/tillyz/tillyz run -
+\end{verbatim}
+
+The manifest is also the natural place to add provenance. A production tool
+could record the specification's digest, the handler versions, and the
+capabilities it used. The reference manifest records the schema and the blocks;
+that is enough for the appendix's tests and for a consumer that wants to
+regenerate a frontend. It is not enough to make a supply-chain claim, and the
+implementation does not make one.
+
+\section{Testing the Extension Boundary}
+
+The appendix's test strategy follows the boundaries:
+
+\begin{center}
+\begin{tabular}{lll}
+\hline
+Layer & Test & What it establishes \\
+\hline
+Reader & block framing, braces in strings & container correctness \\
+Meta-grammar & split and comment handling & layout robustness \\
+Parser & reference cases & recognition and actions \\
+Checker & documented error codes & static contract \\
+Evaluator & reference results & concrete meaning \\
+Bytecode & evaluator/VM equivalence & two executions agree \\
+Manifest & round-trip and generated build & interchange \\
+SDK & coverage block & extension without core edit \\
+\hline
+\end{tabular}
+\par\smallskip
+{\small The tests are differential where possible and concrete where the
+specification itself supplies the expected result. No test claims a proof.}
+\end{center}
+
+The check script is the executable version of the table. It runs the reference
+cases, compares the evaluator with the bytecode VM, asserts the documented
+error codes, appends a coverage block, and compiles a generated frontend from
+its manifest. The generated frontend is then asked to run and compile the same
+source. That last step is the interoperability test: if the manifest or the
+runtime copy were incomplete, the generated binary would fail even though the
+in-process CLI still worked.
+
+\section{What the SDK Does Not Solve}
+
+The SDK does not provide dynamic linking. A handler is a Crystal class compiled
+into the tool; adding one requires rebuilding. That is a deliberate trade for
+a book implementation: the extension is type-checked, debuggable, and
+distributed with the source. A production workbench would need a stable plugin
+ABI, version negotiation, and a sandbox for untrusted extensions. The manifest
+protocol is a first step toward that, but it is a data protocol, not a plugin
+loader.
+
+The SDK also does not promise that two extensions compose. Two handlers cannot
+claim the same block kind, and the registry keeps the last registration. An
+extension that needs to combine blocks should use an analyzer that reads the
+whole specification, or introduce a new kind with an explicit composition
+rule. Making composition automatic would require a theory of block interference
+that the reference implementation does not have.
+
+Those limits are not failures of ambition. They are the conditions under which
+the implementation can be read, tested, and trusted. XenuSynth's contribution
+is not a new parsing algorithm or a new bytecode. It is a demonstration that a
+language definition can be split into named, validated blocks, that the
+executable core can be small, and that new blocks and new consumers can be
+added at the edges without rewriting the center. That is the same argument the
+book makes for language workbenches in \Cref{ch:language-workbenches}, reduced
+to a specification format and a few thousand lines of Crystal.

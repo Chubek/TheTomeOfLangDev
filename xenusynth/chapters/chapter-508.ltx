@@ -1,0 +1,169 @@
+\section{The Framing Problem}
+
+A \texttt{.xns} file is a sequence of blocks. Each block has a header such as
+\texttt{syntax for TillyZ} or \texttt{hoare triples for TillyZ}, followed by a
+brace-delimited body. The reader's job is to recover the block kind, the
+profile name, the raw body, and a source range. It does not know that a
+syntax body has token rules, that an absyn body has constructors, or that a
+codegen body mentions opcodes. That ignorance is the point: a new block kind
+must be readable without changing the reader.
+
+The framing grammar is small enough to state:
+
+\begin{verbatim}
+file    ::= header+ 
+header  ::= words "for" name "{" body "}"
+body    ::= any bytes with balanced braces outside strings and comments
+\end{verbatim}
+
+The implementation in \texttt{src/xenusynth/reader.cr} follows that grammar
+literally. It skips a leading shebang, whitespace, and \texttt{-{}-} comments,
+then reads a header up to the first opening brace. A second scan finds the
+matching closing brace. Braces inside double-quoted strings do not count.
+Braces inside \texttt{-{}-} comments do not count either. Everything else is
+copied verbatim into the block body.
+
+\begin{verbatim}
+while i < bytes
+  i = skip_space_and_comments(text, i)
+  break if i >= bytes
+  header_start = i
+  i = position_of_opening_brace(text, i)
+  brace = i
+  finish = matching_brace(text, brace, locator, path)
+  body = text[brace + 1 ... finish]
+  kind, name = split_header(text[header_start ... brace])
+  blocks << Block.new(kind, name, body, span, body_line, blocks.size)
+  i = finish + 1
+end
+\end{verbatim}
+
+The scan is deliberately byte-oriented. A regex over the whole file would have
+to decide whether an opening brace begins a block, a string, or a comment
+before it knows where the block ends. A single left-to-right pass with a small
+amount of state is easier to justify. The only subtlety is that a comment can
+contain a brace and a string can contain a comment marker; the order of the
+checks therefore matters.
+
+\section{Source Ranges and the Location Discipline}
+
+Every block carries a \texttt{Span}: source path, one-based start line and
+Unicode-scalar column, and an exclusive end. The body also records the line on
+which it begins. Those numbers are not cosmetic. They are what lets a
+diagnostic say \texttt{examples/TillyZ.xns:574:1-628:2} instead of ``somewhere
+in the semantics section''. A span is also carried into every generated node
+and into the bytecode side table, so a division trap can point at the source
+expression that caused it even after two transformations.
+
+The locator builds a table of line-start byte offsets once, then answers a
+position query by binary search. Columns are measured in Unicode scalars, not
+bytes, because the specification permits non-ASCII identifiers and comments.
+Crystal strings are UTF-8, so the implementation slices by byte offset and
+counts characters only when it needs a column. This is the same distinction
+between byte offsets and source coordinates that appears in
+\Cref{ch:lexer-construction}; mixing them is a reliable source of off-by-one
+diagnostics in any compiler.
+
+\section{Blocks, Specifications, and the Handler Registry}
+
+The SDK exposes four types at this layer:
+
+\begin{verbatim}
+class Block
+  getter kind : String    # "syntax", "absyn", ...
+  getter name : String    # "TillyZ"
+  getter body : String
+  getter span : Span
+end
+
+class Spec
+  getter path : String
+  getter name : String
+  getter blocks : Array(Block)
+  def block(kind, name = nil) : Block?
+end
+\end{verbatim}
+
+A \texttt{Spec} is not a dictionary keyed by kind, because a specification may
+legitimately contain several blocks of the same kind under different names, or
+several semantic formalisms for one profile. It is an ordered list with lookup
+helpers. The order is source order, which is the order in which diagnostics
+should be reported and the order in which a human reads the file.
+
+The registry maps a canonical kind string to a \texttt{BlockHandler}. The
+built-in installation registers handlers for \texttt{syntax}, \texttt{absyn},
+\texttt{static checks}, \texttt{semantic primitives}, \texttt{denotational
+semantics}, \texttt{action semantics}, \texttt{hoare triples},
+\texttt{evaluator}, and \texttt{codegen}. The example extension registers
+\texttt{coverage}. If a block's kind is not registered, validation reports
+\texttt{E\_BLOCK\_KIND}; it does not guess.
+
+\begin{center}
+\begin{tabular}{lll}
+\hline
+Block kind & Handler responsibility & Produces \\
+\hline
+\texttt{syntax} & Read token rules and productions & Grammar \\
+\texttt{absyn} & Read types, constructors, fields & Schema \\
+\texttt{static checks} & Validate the contract & Diagnostics \\
+\texttt{semantic primitives} & Validate shared vocabulary & Diagnostics \\
+\texttt{denotational semantics} & Validate presence and policy & Contract \\
+\texttt{action semantics} & Validate presence and policy & Contract \\
+\texttt{hoare triples} & Validate presence and policy & Contract \\
+\texttt{evaluator} & Validate executable profile & Contract \\
+\texttt{codegen} & Validate target description & Contract \\
+\texttt{coverage} (extension) & Check required constructors & Diagnostics \\
+\hline
+\end{tabular}
+\par\smallskip
+{\small The core knows only the handler interface. The table is a
+configuration of the registry, not a case analysis in the reader.}
+\end{center}
+
+\section{Why Not Parse the Bodies Here?}
+
+It is tempting to make the reader understand every block so that a
+specification is one large grammar. That design fails at the first extension.
+A team that adds a \texttt{resource bounds} block would have to modify the
+reader, the tokenizer, and every tool that consumes the file. The block
+boundary is a stable protocol; the body grammar is owned by the handler.
+
+The cost is that the reader cannot check that a block body is syntactically
+valid. It can only check that the braces balance and that the block does not
+run past end of file. That cost is paid immediately by the handler, which has
+the block's exact text and source range. The separation is the same one that
+lets a compiler accept an object file without understanding the target
+instruction set: the container and the payload have different owners.
+
+\section{Meta-Level Layout and Its One Assumption}
+
+The handlers that read grammar and schema bodies group top-level declarations
+by indentation. A declaration starts at the smallest indentation used by a
+nonblank line; continuation lines are indented further. This is a pragmatic
+choice, not a general layout grammar. It works because the specimen uses a
+consistent four-space base and eight-space continuations. It also handles tabs
+by expanding them to tab stops, because the absyn block uses a tab for its
+alternatives. Without that normalization, a continuation line at column one
+would be mistaken for a new declaration.
+
+The assumption is worth documenting rather than hiding. A block body that
+mixes indentation styles at the same nesting level will produce a confusing
+declaration boundary. The remedy is to fix the layout, not to add a
+layout-sensitive parser to the framing layer. The reader's job remains
+bounded and inspectable.
+
+\section{Errors at the Framing Layer}
+
+The framing reader reports three families of error. \texttt{E\_SPEC} covers a
+missing opening brace, an empty header, an unterminated block, and a file with
+no blocks. \texttt{E\_IO} covers an unreadable path. \texttt{E\_BLOCK\_KIND}
+is emitted later by the registry, not by the reader. The distinction matters
+for tooling: a syntax error in a block body should not be reported as a
+malformed container, and an unknown extension should not be reported as a
+broken brace.
+
+The reader also rejects blocks that name different profiles. A specification
+is about one language, and a block header that says \texttt{for Other} is
+almost always a copy-paste error. The check is cheap and catches a class of
+mistakes that would otherwise surface as mysterious missing-block diagnostics
+much later.

@@ -1,0 +1,164 @@
+\section{The Schema Between Syntax and Meaning}
+
+The absyn block is a declaration of the tree language that semantic actions
+build. It is not a Crystal class hierarchy, a union type, or a serializer. It is
+a small algebraic schema in the spirit of ASDL. Each declaration names a type
+and gives its constructors. A constructor has a name and a sequence of named
+fields; each field has a type and an optional quantifier. The TillyZ schema
+begins:
+
+\begin{verbatim}
+program = Program(programitem* items)
+
+programitem
+    = StatementItem(statement stmt)
+    | DefinitionItem(definition defn)
+    | DirectiveItem(directive dir)
+\end{verbatim}
+
+A product declaration has the form \texttt{name = (field, ...)}. Its
+constructor is the capitalized type name. Thus
+
+\begin{verbatim}
+binding = (identifier name, datatype? ty, bool mutable)
+\end{verbatim}
+
+declares a constructor \texttt{Binding} with fields \texttt{name},
+\texttt{ty}, and \texttt{mutable}. A sum declaration lists alternatives with
+vertical bars. A declaration may end with \texttt{attributes (location? loc)};
+that marks every constructor of the type as location-bearing. The schema reader
+records the marker, but it does not add a visible field. A location is carried
+by the node itself, so an action can attach one with \texttt{at @span} without
+pretending that every constructor has an explicit source-location argument.
+
+\section{Quantifiers and Field Shape}
+
+The four field quantifiers mirror the four shapes an action can produce:
+
+\begin{center}
+\begin{tabular}{lll}
+\hline
+Declaration & Action value & Node accessor \\
+\hline
+\texttt{expression operand} & one node & \texttt{node("operand")} \\
+\texttt{datatype? ty} & optional & \texttt{optional("ty")} \\
+\texttt{expression* args} & list & \texttt{nodes("args")} \\
+\texttt{variable+ lhs} & nonempty list & \texttt{nodes("lhs")} \\
+\hline
+\end{tabular}
+\par\smallskip
+{\small The schema quantifier is a contract on the action, not a runtime
+container choice. The runtime stores lists as ordered \texttt{XList} values and
+optionals as \texttt{XOptional}.}
+\end{center}
+
+The distinction between \texttt{*} and \texttt{+} is a contract on the
+action. A constructor field declared \texttt{+} still accepts a list at
+runtime, but an action that can produce an empty list for it is a specification
+bug. The action evaluator checks that a list field receives a list and that an
+optional field receives an optional value. The action validator checks arity
+and constructor names before any source program is read. Neither proves that
+every grammar path through a quantified item is nonempty. That would require a
+separate emptiness analysis, and the reference profile does not need one.
+
+\section{Actions Must Agree With the Schema}
+
+Every constructor call in every action is looked up in the schema before any
+source program is read. The validator walks the action tree, ignores the helper
+names, and checks three things: the constructor exists, the arity matches, and
+the action's shape is compatible with the field's quantifier. A typo such as
+\texttt{Definitionitem(\$d)} is therefore a specification error with a source
+range, not a runtime failure after a successful parse.
+
+\begin{verbatim}
+CallAction(name, args):
+    if name in HELPERS: validate each arg; return
+    constructor = schema.constructor(name) or raise E_ACTION_CONSTRUCTOR
+    if constructor.fields.size != args.size: raise E_ACTION_ARITY
+\end{verbatim}
+
+The validator is intentionally structural. It does not type-check the
+expression passed to a field. The field \texttt{expression expr} expects a
+node whose eventual kind is an expression, but the schema does not encode that
+refinement. The static checker supplies the semantic type later. Keeping the
+validator structural means an extension can add constructors and actions
+without teaching the meta-level a full type system.
+
+\section{Why Constructors Are Data}
+
+The runtime represents a node as an \texttt{AstNode} with a kind string, a
+dictionary of named fields, an identity, and an optional source range. There is
+no generated Crystal class for \texttt{VariableDefinition}. That choice has
+three consequences.
+
+First, an extension can add a constructor by editing the absyn block. The
+parser's action evaluator asks the schema for the field names and builds the
+node dynamically. No recompilation of a host class hierarchy is required.
+
+Second, the checker and backends can traverse a generic node without a visitor
+for every class. They switch on the kind name and read the fields they need.
+The cost is that a misspelled field is a runtime \texttt{E\_AST} error unless
+the action validator caught it earlier. The validator is therefore not
+optional; it is what keeps the generic representation honest.
+
+Third, the schema is the natural unit of interoperability. A manifest that
+contains the absyn block tells another tool the exact constructor names,
+field names, and quantifiers. That tool can consume a serialized tree or write
+a new backend without linking a Crystal class hierarchy. The JSON manifest in
+\Cref{app:xenusynth-sdk} carries the schema verbatim for exactly this reason.
+
+\section{Identifiers, Tokens, and Spans}
+
+A captured token is not a string. It carries its type, its exact bytes, and
+its source range. The action helper \texttt{text(\$id)} turns a token into an
+identifier value that retains both the text and the range. That is why
+\texttt{Binding(text(\$id), \$ty, false)} can later report a duplicate binding
+at the identifier's position rather than at the enclosing declaration.
+
+When an action attaches \texttt{at span(\$id)}, the resulting node gets the
+token's range. When it attaches \texttt{at @span}, it gets the range of the
+whole production. A node without an explicit annotation keeps no range; the
+checker and evaluator fall back to the nearest located ancestor when they must
+report a problem. The implementation does not invent a range for a node that
+the specification did not locate. That distinction is visible in the bytecode
+side table, where an instruction may have no span.
+
+The location policy also has a cost: a node created inside a helper such as
+\texttt{fold\_left} gets a covering range computed from its operands, not from
+the production that invoked the helper. The covering range is useful for a
+diagnostic, but it is not a proof that every byte in the range belongs to the
+node. It is a source hint, not a semantic identity.
+
+\section{Reserved Constructors and Honest Coverage}
+
+The TillyZ schema declares many constructors that the active grammar never
+emits: functions, records, patterns, exception handlers, and most of the
+directive family. They are part of the language's planned surface. The
+checker and evaluator reject them with \texttt{E\_UNSUPPORTED} if an
+extension begins to emit them without also extending the executable profile.
+This is the right failure mode. A reserved constructor that silently acquired
+a default meaning would make the specification lie about what it implements.
+
+A language definition can therefore grow in two directions. It can add syntax
+and schema constructors, and it can add the checking and execution rules that
+give those constructors meaning. The coverage extension in
+\Cref{app:xenusynth-sdk} is a minimal way to state which constructors a
+profile promises to exercise. It does not enforce coverage; it records a
+contract that a test suite or a review can check.
+
+\section{The Schema Is Not the Type System}
+
+It is worth separating the schema's field types from the language's semantic
+types. The field \texttt{expression expr} says that a subtree is expected to be
+an expression node. It does not say that the expression has type
+\texttt{Int}. The field \texttt{datatype? ty} says that an annotation is
+optional; it does not say which annotations are legal. Those facts belong to
+the static-check block and the shared checker. Conflating the two would make
+the schema a second type system, and the two would inevitably disagree.
+
+The reference profile keeps the distinction clean: the schema validates
+construction, the checker assigns \texttt{Int}, \texttt{Bool}, or
+\texttt{Unit}, and the evaluator reads values from slots whose types the
+checker recorded. When a specification grows a richer type system, the schema
+should still describe shape, not typing. The type rules belong in the static
+checks, where they can be read as rules rather than inferred from field names.

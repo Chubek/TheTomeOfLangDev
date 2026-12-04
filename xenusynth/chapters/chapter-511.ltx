@@ -1,0 +1,165 @@
+\section{One Pass, Two Consumers}
+
+The static-check block in a \texttt{.xns} file is the shared contract between
+the evaluator and every backend. In the reference implementation the block is
+validated as a contract, and the executable pass lives in
+\texttt{Runtime::Checker}. The pass walks the parsed tree in source order,
+resolves every name to a numbered slot, assigns a type to every expression,
+records feature directives, and returns a \texttt{Checked} value. The evaluator
+and the bytecode compiler consume that value and never re-resolve a name.
+
+The decision to share the pass is not a convenience. A name can be bound in a
+nested block, shadowed by an inner declaration, captured by a later statement,
+or mentioned in a branch that never executes. If each backend performed its own
+resolution, the two would eventually disagree about which slot a variable
+denotes. Sharing the pass makes that disagreement impossible by construction.
+It also gives diagnostics a single source: a duplicate declaration is reported
+once, before any execution strategy is selected.
+
+\section{Scopes, Slots, and Publication Order}
+
+A scope is a map from names to binding information. The checker keeps a stack
+of scopes. A block statement pushes a scope, checks its items in order, and
+pops it. Lookup searches from the innermost scope outward. A declaration is
+published only after its initializer has been checked, so an initializer sees
+the scope as it was before the new binding. That rule makes
+
+\begin{verbatim}
+let x = 1; var x = 2;
+\end{verbatim}
+
+a duplicate in the same scope, while
+
+\begin{verbatim}
+let x = 1; { let x = 2; x; } x;
+\end{verbatim}
+
+is legal shadowing. The first program declares two bindings with the same name
+in one scope; the second declares an inner binding and later reads the outer
+one.
+
+Slot numbers are assigned in preorder, once per binding, including bindings in
+branches that never execute. This is a deliberate deviation from a lazy
+allocator. A statically checked branch still contributes slots, so the slot
+count depends only on the source program, not on a particular execution path.
+That property is what lets the bytecode writer emit a fixed \texttt{slots N}
+header before it knows which branches will run. It also makes the bytecode
+deterministic: two runs of the same source produce the same slot numbers.
+
+\begin{verbatim}
+check_definition VariableDefinition([b], [rhs]):
+    infer rhs
+    if b.ty is present: require its type == type(rhs)
+    reject same-scope b.name with E_DUPLICATE
+    slot = next slot
+    record resolution[b] = (slot, type(rhs), b.mutable)
+    publish b in the current scope
+\end{verbatim}
+
+The order in the listing matters. The initializer is checked before the
+declaration is published. The duplicate check happens before the slot is
+allocated, so a rejected declaration does not consume a slot number. A
+specification that reports an error after incrementing the slot counter would
+make the following error messages depend on the number of earlier errors, which
+is exactly the kind of hidden state a compiler should avoid.
+
+\section{The Active Type Discipline}
+
+The active profile has three semantic types: \texttt{Int}, \texttt{Bool}, and
+\texttt{Unit}. There are no implicit conversions and no truthiness. Arithmetic
+operators require \texttt{Int}; logical connectives and conditions require
+\texttt{Bool}; equality requires two operands of the same type in
+\{\texttt{Int}, \texttt{Bool}\}; ordering requires two \texttt{Int}s. A
+variable's type comes from the type of its initializer unless an annotation is
+present, in which case the annotation and the initializer must agree.
+
+The checker records both a type for every expression node and a resolution for
+every variable occurrence. Recording the type on the node is useful for
+diagnostics and for later analyses. Recording the resolution on the occurrence
+is what the evaluator and backend actually need: a \texttt{VariableExpression}
+knows its slot without searching a scope again. The resolution for an
+assignment target is recorded on the target node, not on the assignment
+statement, so a backend can lower the target without knowing how the statement
+was parsed.
+
+\section{Error Codes and Their Spans}
+
+\begin{center}
+\begin{tabular}{lll}
+\hline
+Code & Condition & Reported at \\
+\hline
+\texttt{E\_DUPLICATE} & two bindings in one scope & the new declaration \\
+\texttt{E\_UNBOUND} & no binding in any enclosing scope & the identifier \\
+\texttt{E\_IMMUTABLE} & assignment to a \texttt{let} binding & the target \\
+\texttt{E\_TYPE} & operand or initializer has the wrong type & the operand \\
+\texttt{E\_UNSUPPORTED} & reserved or inactive form & the node \\
+\texttt{E\_DIV\_ZERO} & runtime integer division by zero & the expression \\
+\hline
+\end{tabular}
+\par\smallskip
+{\small Static errors and runtime traps share a code vocabulary but not a
+phase. The checker never evaluates, and the evaluator never re-checks.}
+\end{center}
+
+The span discipline is part of the contract. \texttt{E\_UNBOUND} points at the
+identifier, not at the enclosing expression.
+\texttt{E\_IMMUTABLE} points at the assignment target.
+\texttt{E\_DUPLICATE} points at the new declaration.
+\texttt{E\_TYPE} points at the offending operand or initializer.
+\texttt{E\_DIV\_ZERO} points at the division expression. These choices are not
+arbitrary. A diagnostic that points at a whole statement forces the reader to
+search for the offending subexpression; a diagnostic that points at the
+subexpression is immediately actionable.
+
+\section{Worked Examples}
+
+The reference cases can be read as tests of the checking rules:
+
+\begin{center}
+\begin{tabular}{lll}
+\hline
+Source & Result & Rule exercised \\
+\hline
+\texttt{let x: bool = 1;} & \texttt{E\_TYPE} & annotation vs initializer \\
+\texttt{let x = 1; x = 2;} & \texttt{E\_IMMUTABLE} & \texttt{let} is immutable \\
+\texttt{\{ let x = 1; \} x;} & \texttt{E\_UNBOUND} & block scope ends \\
+\texttt{let x = 1; var x = 2;} & \texttt{E\_DUPLICATE} & same-scope redeclaration \\
+\texttt{let x = 7; 8; if (true) \{ 9; \} let y = 10;} & 8 & top-level result \\
+\hline
+\end{tabular}
+\end{center}
+
+The fourth case is worth pausing on. The inner \texttt{var x} is a new binding
+in the same scope as the outer \texttt{let x}; it is not shadowing. Shadowing
+requires a nested scope, which is what the third case demonstrates. A language
+that allowed same-scope redeclaration would have to specify whether the old
+slot is reused or a new one is allocated, and whether the old binding remains
+visible to a closure. The reference profile avoids that question by rejecting
+the program.
+
+The fifth case separates checking from execution. The top-level expression
+statement \texttt{8;} sets the result to eight. The later \texttt{if} statement
+executes its branch, which contains \texttt{9;}, but a nested expression
+statement does not replace the result. The final \texttt{let y = 10;} is a
+declaration and also does not replace the result. The checker accepts the
+program and the evaluator returns eight. Nothing about that outcome depends on
+the branch condition being statically true; the rule is structural.
+
+\section{Why the Checker Is Not the Semantics}
+
+A static-check block may contain prose, equations, or a proof-oriented
+description. The reference implementation does not interpret that prose as
+host code. It implements the shared pass that the specimen describes and
+validates that the block is present. The denotational, action, and Hoare blocks
+remain the normative descriptions of meaning and property. This division is
+honest about what has been mechanized.
+
+The division also makes the checker auditable. A reader can compare the
+\texttt{check\_definition} and \texttt{infer} rules in the specification with
+the small set of methods in \texttt{checker.cr}. There is no hidden
+interpreter for the rule notation and no generated code whose behavior is
+harder to inspect than the rules. The cost is that a richer language would
+need either a larger hand-written checker or a real interpreter for the
+rule notation. The reference implementation chooses the first option because
+the active profile is deliberately small.

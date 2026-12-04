@@ -1,0 +1,157 @@
+\section{Two Languages in One Block}
+
+A syntax block describes two things at once. The token rules describe the
+lexical language: which byte sequences become identifiers, integers, comments,
+and punctuation. The productions describe the phrase structure: which token
+sequences form a program, a statement, or an expression. XenuSynth reads both
+and generates a scanner and a recursive-descent parser. The generated parser
+also executes the semantic actions that build the abstract syntax.
+
+The token section of the TillyZ block begins with three skipped rules:
+
+\begin{verbatim}
+SPACE[skip] = RE("[ \t\r\n]+")
+LINE[skip]  = RE("#[^\r\n]*") | RE("//[^\r\n]*")
+BLOCK[skip] = delimited("/*", "*/", nonnested, E_UNTERMINATED_COMMENT)
+IDENTIFIER  = RE("[A-Za-z_][A-Za-z0-9_]*")
+INTEGER     = RE("[0-9]+")
+\end{verbatim}
+
+A \texttt{RE} matcher is a regular expression tested at the current byte
+position. A \texttt{delimited} matcher consumes an opener, then everything up
+to the first closer; it does not nest. The optional final argument is the
+error code reported when the closer is missing. A skipped rule is consumed
+between tokens and never reaches the parser. This is why a block comment can
+contain braces or semicolons without disturbing the grammar.
+
+The scanner gives quoted terminals priority over regular-expression tokens
+when both match at the same position. The priority is what makes
+\texttt{let}, \texttt{if}, \texttt{true}, and \texttt{false} keywords rather
+than identifiers. An alphabetic terminal also requires a non-identifier
+character after it, so \texttt{letx} does not tokenize as \texttt{let}
+followed by \texttt{x}. When no terminal matches, the scanner chooses the
+longest regular-expression match; ties are broken by definition order. This is
+maximal munch with a keyword exception, stated once in the specification
+instead of implemented as a hand-written keyword table.
+
+\section{Productions, Bindings, and Quantifiers}
+
+A production is a name, an optional \texttt{[start]} marker, and one or more
+alternatives separated by \texttt{|}. Each alternative is a sequence of items
+followed by an optional action. An item may be a quoted terminal, a token
+rule, or another production. A binding \texttt{name:item} captures the item's
+value; a postfix \texttt{?}, \texttt{*}, or \texttt{+} makes it optional, a
+list, or a nonempty list. The production for a program is typical:
+
+\begin{verbatim}
+program[start]
+    = items:programitem* EOF => Program($items)
+
+blockitem
+    = d:definition => DefinitionStatement($d) at @span
+    | s:statement  => $s
+\end{verbatim}
+
+The parser generated from these rules is a backtracking recursive-descent
+parser. Each production is a function of a token index. Each alternative tries
+its items in order; a failed item restores the index and the next alternative
+is tried. Results are memoized by production name and token index, so a
+subtree that is tried from two contexts is recognized once. The memo table is
+also the reason the implementation reports left recursion instead of looping:
+if a production re-enters itself at the same index, no progress is possible.
+
+\begin{verbatim}
+parse_production(name, index):
+    if memo has (name, index): return memo[name, index]
+    if (name, index) is in progress: raise E_LEFT_RECURSION
+    for alternative in production.alternatives:
+        result = parse_alternative(alternative, index)
+        if result: memo[name, index] = result; return result
+    memo[name, index] = failure
+\end{verbatim}
+
+Backtracking is acceptable here because the grammar is small and the memo
+table turns the worst case into a polynomial bound in the number of tokens
+times the number of productions. A production with a large ambiguous prefix
+would still pay for constructing intermediate values before discarding them.
+A production compiler for a larger language would use a packrat cache with
+careful retention, or an LR table, as developed in
+\Cref{ch:top-down,ch:lr-parsing}. XenuSynth chooses the smaller, auditable
+algorithm and states the restriction.
+
+\section{Actions Are Expressions, Not Host Code}
+
+An action is built from four constructs: a variable reference \texttt{\$name},
+a constructor call \texttt{Ctor(...)}, a list literal \texttt{[...]}, and an
+optional location annotation \texttt{at @span} or \texttt{at span(\$x)}. The
+name \texttt{@span} denotes the range of the whole production; \texttt{span}
+denotes the range of a captured token. Helper calls such as \texttt{text},
+\texttt{some}, \texttt{none}, \texttt{pair}, \texttt{fold\_left}, and
+\texttt{compare\_one} are part of the action vocabulary, not a general-purpose
+host language.
+
+Consider the active arithmetic grammar. It writes precedence by stratifying
+productions rather than by declaring precedence:
+
+\begin{verbatim}
+sum     = lhs:product tail:sum_tail* => fold_left(BinaryExpression, $lhs, $tail)
+sum_tail = "+" e:product => pair(Add, $e)
+         | "-" e:product => pair(Subtract, $e)
+
+equality = lhs:ordering tail:equality_tail? => compare_one($lhs, $tail)
+equality_tail = "==" e:ordering => pair(Equal, $e)
+\end{verbatim}
+
+\texttt{fold\_left} takes a constructor name, an initial value, and a list of
+operator/value pairs. It builds a left-associated tree and attaches a covering
+location to each new node. \texttt{compare\_one} returns its left operand when
+the tail is absent; otherwise it builds one comparison node with a one-element
+operator list and a one-element right-hand list. The small helper vocabulary
+exists so that common shapes in the specimen do not require a host callback.
+It also gives the action validator a closed set of names to check against the
+absyn schema.
+
+\section{A Worked Recognition}
+
+Take the source \texttt{let x = 2; x + 3;}. The scanner produces
+\texttt{let}, \texttt{x}, \texttt{=}, \texttt{2}, \texttt{;}, \texttt{x},
+\texttt{+}, \texttt{3}, \texttt{;}, \texttt{EOF}. The start production tries
+the program-item alternatives. The first item is a \texttt{definition}, which
+matches \texttt{let x = 2;}: the binding rule sees the keyword \texttt{let},
+the identifier token, the optional type annotation (absent), the equals sign,
+the expression \texttt{2}, and the semicolon. Its action constructs a
+\texttt{VariableDefinition} whose binding list contains a \texttt{Binding}
+with the identifier text, no type, and \texttt{mutable = false}.
+
+The second program item is a statement. The assignment alternative fails at
+the equals sign, so the parser backtracks and tries the expression statement.
+The expression is a sum. The product rule recognizes \texttt{x}; the
+sum-tail loop sees \texttt{+} and recognizes the product \texttt{3}. The
+\texttt{fold\_left} action builds \texttt{BinaryExpression(Add, x, 3)}. The
+statement action wraps it in an \texttt{ExpressionStatement}. The final
+\texttt{EOF} item matches without consuming the end token, and the start
+production returns a \texttt{Program} node with two items.
+
+The trace is also a check on the memo table. When the statement alternative
+fails at the equals sign, its sub-results are not reused as though they were
+successful. The memo table stores failure as a fact for that production and
+index, and success only for complete alternatives. That asymmetry is what
+prevents a failed prefix from poisoning a later, longer parse.
+
+\section{Error Reporting and Limits}
+
+The parser records the furthest token index reached and the set of expected
+items at that index. When every alternative fails, it reports those
+expectations at the furthest token, not at the start of the start production.
+For the missing semicolon in \texttt{let x = 2}, the report points at the end
+of input and says that \texttt{;} was expected. That is the same information a
+hand-written recursive-descent parser would have to thread through its
+functions, but here it falls out of the generated parse loop.
+
+The grammar has no left recursion, no precedence table, and no error-recovery
+productions. It also has no semantic predicates. A specification that needs
+those features must express them through stratified productions, a later
+checking pass, or an extension to the parser generator. This is a deliberate
+boundary: the active profile is small enough that the generated parser can be
+read in one sitting, and the specification remains a description of the
+language rather than a program in a second, undocumented language.
