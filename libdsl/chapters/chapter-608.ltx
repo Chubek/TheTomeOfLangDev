@@ -1,0 +1,284 @@
+%% chapter-608.ltx -- Expression Templates and Fused Evaluation (app:libdsl-expr)
+%% User guide: how to USE the dsl::ExprTemplates faculty of LibDSL.
+
+\section{What the ExprTemplates Faculty Is For}
+
+Expression templates let operators build a small tree that \emph{records} a
+computation instead of performing it immediately. You write \verb|a + b * c|,
+the operators return a lazy tree, and a single call to \verb|.eval()| walks
+that tree and produces the answer. The \verb|ExprTemplates| faculty gives you
+this behavior for any type you attach it to, with the whole tree resolved at
+compile time.
+
+The word ``fused'' here needs a precise meaning. In this faculty
+\verb|.eval()| performs one recursive descent over the entire expression tree
+and applies the standard arithmetic function objects to the values that your
+operands yield. In other words, it computes \verb|Op{}(lhs_value, rhs_value)|
+where each value comes from a call to \verb|expr_value()|, and it is
+\emph{scalar-valued}: the operation is applied once to the operand values, not
+once per element of an array. Because all the node types are known at compile
+time, the optimizer can inline the whole descent into a single straight-line
+arithmetic expression, which is where the benefit comes from. It is not a
+per-element loop-fusion engine for containers; see the discussion of the
+vector sketch below and the gotchas at the end of this chapter.
+
+There is a deliberate family resemblance to \Cref{app:libdsl-ast}: both build
+trees from operators. The difference is one of intent and of type. An
+\verb|dsl::ASTNode| (see \Cref{app:libdsl-ast}) is a runtime-typed, persistent
+value tree you can print, copy, and rewrite. An expression-template tree is a
+compile-time-typed, ephemeral structure whose only job is to compute one value
+when you call \verb|.eval()|. Keep that distinction in mind.
+
+\section{The Pieces and the Contract}
+
+You attach the faculty with the mixin idiom of \Cref{app:libdsl-mixins}:
+derive a class from \verb|dsl::DSL<Derived, dsl::ExprTemplates>|. The mixin
+then injects friend operators for your \verb|Derived| type. In return, your
+\verb|Derived| class must provide one member:
+
+\begin{center}
+\begin{tabular}{ll}
+\hline
+Requirement & Meaning \\
+\hline
+\texttt{expr\_value()} & Returns the underlying value used at evaluation time \\
+operator \texttt{+}    & Builds \texttt{dsl::BinExpr<std::plus<>, ...>} \\
+operator \texttt{-}    & Binary minus and unary negation \\
+operator \texttt{*}    & Builds \texttt{dsl::BinExpr<std::multiplies<>, ...>} \\
+operator \texttt{/}    & Builds \texttt{dsl::BinExpr<std::divides<>, ...>} \\
+\texttt{.eval()}       & On any expression node: perform the computation \\
+\hline
+\end{tabular}
+\end{center}
+
+A practical detail: give your \verb|Derived| class an explicit constructor.
+Aggregate initialization of a class that inherits a CRTP base is awkward in
+C++20, so a constructor such as \verb|explicit Scalar(double v)| avoids subtle
+initialization errors. The \verb|expr_value()| member is what \verb|.eval()|
+actually consumes, so it should return the scalar (or value) you want the
+arithmetic to operate on.
+
+The operators are friends of the mixin, so they are found by
+argument-dependent lookup on your \verb|Derived| value. There are also free
+operators that let a \verb|dsl::BinExpr| or \verb|dsl::UnaryExpr| appear on the
+left of another operation, which is what makes a chained expression like
+\verb|a + b * c| build one nested tree. The two node types are:
+
+\begin{center}
+\begin{tabular}{lll}
+\hline
+Type & Fields & \texttt{eval()} behaviour \\
+\hline
+\texttt{dsl::BinExpr<Op,L,R>}   & \texttt{lhs}, \texttt{rhs} & Apply \texttt{Op\{\}} to the evaluated operands \\
+\texttt{dsl::UnaryExpr<Op,E>}   & \texttt{operand}           & Apply \texttt{Op\{\}} to the evaluated operand \\
+\hline
+\end{tabular}
+\end{center}
+
+The \texttt{Op} tags are the standard function objects
+\verb|std::plus<>|, \verb|std::minus<>|, \verb|std::multiplies<>|,
+\verb|std::divides<>|, and \verb|std::negate<>|. Everything is
+\verb|constexpr|, so a fully constant expression can be evaluated at compile
+time.
+
+\section{Worked Example: A Scalar Expression}
+
+The scalar case is the real, verified API of this faculty. We give the wrapper
+an explicit constructor and a \verb|double expr_value()|, then let the
+operators build a lazy tree. Nothing is computed until \verb|.eval()| is
+called: \verb|.eval()| applies \verb|std::multiplies<>| to the values of
+\verb|b| and \verb|c|, then \verb|std::plus<>| to the value of \verb|a| and
+that result.
+
+\begin{verbatim}
+#include "LibDSL.hpp"
+#include <iostream>
+
+struct Scalar : dsl::DSL<Scalar, dsl::ExprTemplates> {
+    double val;
+    explicit constexpr Scalar(double v) : val(v) {}
+    constexpr double expr_value() const { return val; }
+};
+
+int main() {
+    Scalar a{3.0}, b{4.0}, c{2.0};
+
+    auto expr = a + b * c;       // lazy: a tree, no arithmetic yet
+    double r = expr.eval();      // 3 + 4*2 = 11
+    std::cout << r << "\n";      // 11
+
+    // Mixing a DSL value with a plain scalar on the right also works:
+    // the literal is used as-is by eval_operand.
+    double s = (a + 2.0).eval(); // 5
+    std::cout << s << "\n";
+
+    // Unary negation is available too.
+    std::cout << (-a).eval() << "\n"; // -3
+}
+\end{verbatim}
+
+The plain \verb|2.0| on the right works because of how an operand is
+resolved at evaluation time: an operand that has \verb|.eval()| is evaluated
+recursively; one that has \verb|.expr_value()| (your \verb|Derived| object)
+yields its underlying value; and anything else (a raw \verb|double|, for
+instance) is used as-is. This is why a nested expression, a DSL value, and a
+literal can all sit in the same tree.
+
+Because the constructor, operators, and \verb|.eval()| are \verb|constexpr|,
+you can fold a whole expression at compile time:
+
+\begin{verbatim}
+constexpr Scalar x{2.0}, y{5.0}, z{3.0};
+static_assert((x + y * z).eval() == 17.0);
+\end{verbatim}
+
+\section{The Vector Sketch: Illustrative, Not Literal Code}
+
+The top-of-file feature reference in \verb|LibDSL.hpp| contains a motivating
+sketch worth reading but not copying verbatim. It shows something like a
+\verb|VecDSL| holding \verb|std::vector<float>| values and an expression
+\verb|a + b * c| allegedly producing \verb|{29, 42, 57}| element-wise. That is
+an \emph{illustrative sketch}, not code the implementation literally
+evaluates. It is worth understanding why, because it clarifies what the
+faculty actually does.
+
+\begin{verbatim}
+// SKETCH from the header's feature reference -- does NOT compile as written.
+// struct VecDSL : dsl::DSL<VecDSL, dsl::ExprTemplates> {
+//     std::vector<float> data;
+// };
+// VecDSL a{{1,2,3}}, b{{4,5,6}}, c{{7,8,9}};
+// auto expr  = a + b * c;
+// auto result = expr.eval();   // claimed {29, 42, 57}
+\end{verbatim}
+
+There are two independent problems. First, a class with a CRTP base and a
+\verb|std::vector| member is not initializable with the braced form shown;
+as noted above, you generally need an explicit constructor. Second and more
+fundamentally, \verb|.eval()| is scalar-valued: it applies
+\verb|std::multiplies<>| and \verb|std::plus<>| to whatever
+\verb|expr_value()| returns, and \verb|std::vector<float>| has no
+\verb|operator*| or \verb|operator+|. So the sketch cannot evaluate
+element-wise out of the box.
+
+If you do want element-wise behavior, \verb|expr_value()| must return a value
+type of your own that defines those operators (for example a wrapper around a
+vector with element-wise \verb|+| and \verb|*|). Even then, each binary node
+produces a whole result value, so you get one temporary per node rather than a
+single fused loop over the arrays. The guaranteed, built-in behavior is the
+scalar one shown in the previous section: defer the whole expression and
+evaluate it in one inlined recursive descent.
+
+\section{When It Pays Off}
+
+The benefit is deferral plus inlining, not array loop fusion. The table below
+is a practical rule of thumb.
+
+\begin{center}
+\begin{tabular}{lp{8cm}}
+\hline
+Situation & Verdict \\
+\hline
+A chain of scalar arithmetic you want as one expression & Wins: no eager intermediates, fully inlined \\
+\texttt{constexpr} numeric computation & Wins: whole tree folds at compile time \\
+Building an expression now, evaluating it later or never & Wins: the tree captures intent cheaply \\
+Element-wise math over large arrays & Not built in: needs a custom value type with element-wise operators \\
+Expressions you must inspect, print, or rewrite & Wrong tool: use \texttt{dsl::AST} \\
+\hline
+\end{tabular}
+\end{center}
+
+The guaranteed win is \emph{deferral}: the expression is captured as one small
+object and no work is done until you ask for it. That lets you build an
+expression in one place and decide later whether, when, or how many times to
+evaluate it. Because the entire tree's types are visible to the compiler, the
+optimizer can inline the single \verb|.eval()| descent into straight-line
+code. For a different flavor of deferral that caches one computed result, see
+\verb|dsl::Lazy| in \Cref{app:libdsl-values}.
+
+\section{Interaction with AST (Worked Example)}
+
+Both faculties build trees, and it is natural to bridge them. Expression
+templates produce a value; \verb|dsl::ASTNode| produces a rewritable,
+printable representation. A common pattern is to evaluate an expression
+template and store the result in an AST leaf, or to build an AST that mirrors
+the operator structure so it can be simplified by
+\Cref{app:libdsl-rewrite}. Note the explicit constructor here as well: it
+makes the three \verb|Expr| values well-formed.
+
+\begin{verbatim}
+#include "LibDSL.hpp"
+#include <iostream>
+
+struct Expr : dsl::DSL<Expr, dsl::ExprTemplates> {
+    long v;
+    explicit Expr(long x) : v(x) {}
+    long expr_value() const { return v; }
+};
+
+int main() {
+    Expr a{2}, b{3}, c{4};
+    long value = (a + b * c).eval();        // 2 + 3*4 = 14
+
+    // Bridge: capture the computed value as a value-type AST leaf,
+    // or describe the same shape as a rewritable AST.
+    auto as_leaf  = dsl::leaf<"result">(value);          // (result 14)
+    auto mirrored = dsl::node<"add">(
+        dsl::leaf<"num">(a.v),
+        dsl::node<"mul">(dsl::leaf<"num">(b.v), dsl::leaf<"num">(c.v)));
+
+    std::cout << as_leaf.dump()  << "\n";  // (result 14)
+    std::cout << mirrored.dump() << "\n";
+    // (add (num 2) (mul (num 3) (num 4)))
+    // and it can now be handed to dsl::rewrite_set from the rewrite faculty.
+}
+\end{verbatim}
+
+You cannot run \verb|dsl::rewrite_set| on an expression-template tree: it is
+a family of distinct compile-time types with no runtime tag or child
+accessors. If you need tag-based matching and fixpoint rewriting, materialize
+an \verb|ASTNode| first. Conversely, an \verb|ASTNode| has no \verb|.eval()|
+that applies arithmetic; it is structural data.
+
+\section{Limits and Gotchas}
+
+\begin{itemize}
+  \item \textbf{\texttt{.eval()} is scalar-valued.} It applies
+    \verb|std::plus<>|, \verb|std::multiplies<>|, and friends once to the
+    operand values returned by \verb|expr_value()|. It is not an element-wise
+    array kernel. The vector \verb|a + b * c| sketch in the header is a
+    sketch, not literal working code.
+
+  \item \textbf{\texttt{expr\_value()} is mandatory.} If your \verb|Derived|
+    class does not provide \verb|expr_value()|, operand resolution falls back
+    to using the \verb|Derived| object itself, and the standard function
+    objects will try to add or multiply DSL objects, which fails to compile.
+    Always return the underlying arithmetic value.
+
+  \item \textbf{Provide a constructor.} A class that inherits a CRTP base is
+    not cleanly aggregate-initializable in C++20. Give it an explicit
+    constructor (as in the examples) rather than relying on brace
+    initialization of a data member.
+
+  \item \textbf{Operators apply to what \texttt{expr\_value()} returns.} For
+    container element-wise behavior you must define \verb|+|, \verb|*|, and
+    so on for that value type, and you will still get one whole result value
+    per node. A raw \verb|std::vector| has no such operators, so using it
+    directly produces a template error deep inside \verb|eval()|.
+
+  \item \textbf{The tree borrows its operands.} The expression object stores
+    copies of, or references to, the operands you passed. Do not let a
+    \verb|Derived| value be destroyed while a lazily built expression that
+    refers to it is still pending; evaluate within the operands' lifetime.
+
+  \item \textbf{No division-by-zero or overflow policy.} \verb|/| maps to
+    \verb|std::divides<>| and \verb|-| to \verb|std::minus<>| / negate with
+    whatever semantics your value type has. The faculty adds no checking.
+
+  \item \textbf{Not a CAS or rewrite engine.} Expression templates build a
+    computation tree, not a symbolic algebra system. For matching by tag,
+    simplification to a fixpoint, and equivalence reasoning, use the AST and
+    rewrite faculties (\Cref{app:libdsl-ast}, \Cref{app:libdsl-rewrite}) or
+    the e-graph machinery of \Cref{ch:equality-saturation} and
+    \Cref{app:libdsl-sexpr}.
+\end{itemize}

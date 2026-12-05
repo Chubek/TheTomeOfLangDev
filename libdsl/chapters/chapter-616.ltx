@@ -1,0 +1,308 @@
+\section{What the Terminal Faculties Provide}
+
+LibDSL ships a self-contained terminal subsystem under the umbrella header
+\texttt{LibDSL.hpp}. It answers three everyday questions for an application
+that writes to a terminal: what the terminal can do, how to emit escape
+sequences safely, and how to render styled Unicode text. Everything lives in
+\texttt{dsl::terminal} and \texttt{dsl::escape}; two CRTP feature tags,
+\texttt{dsl::Terminfo} and \texttt{dsl::GlobalEscapeCodes}, expose the same
+machinery to a derived DSL as described in \Cref{app:libdsl-mixins}. The
+Unicode, grapheme, colour, and escape handling is adapted from TTyPack (MIT),
+and the whole subsystem has no dependency beyond the C++20 standard library.
+
+You do not have to attach a mixin to use it. The free functions and value
+types in the namespaces work directly after a single
+\texttt{\#include "LibDSL.hpp"}. The mixin tags are a convenience for language
+authors who already build a \texttt{dsl::DSL} and want typed aliases such as
+\texttt{StyledText} or \texttt{TextColor} on the derived class. This chapter
+uses the namespaces directly, which is the most common pattern for an
+application that only needs to print.
+
+Three layers are worth keeping distinct. \texttt{dsl::terminal::terminfo}
+reads compiled terminfo database entries and answers capability lookups.
+\texttt{dsl::escape} is a typed vocabulary of control, CSI, SGR, OSC, DCS, and
+extension operations that render to bytes. The TTyPack-derived styled layer
+(\texttt{terminal::StyledText}, \texttt{terminal::Sequence}, colours, and
+render modes) builds sanitized, width-aware, ANSI-coloured output. CLI help
+rendering in \Cref{app:libdsl-cli} and script diagnostics in
+\Cref{app:libdsl-script} both reuse this layer.
+
+\section{Reading Terminfo Capabilities}
+
+Terminfo describes a terminal with three kinds of capability: boolean flags,
+numeric values, and string programs. Load an entry, then query it. The loader
+is passive: it never probes the terminal or changes its state.
+
+\begin{verbatim}
+#include "LibDSL.hpp"
+#include <iostream>
+
+int main() {
+  // Load the entry named by the TERM environment variable.
+  auto entry = dsl::terminal::terminfo::load();
+  if (!entry.is_ok()) {
+    std::cerr << "terminfo: " << entry.unwrap_err() << "\n";
+    return 1;
+  }
+  auto& db = entry.unwrap();
+
+  std::cout << "names: " << db.names << "\n";
+  if (auto cols = db.num("cols"))   std::cout << "columns: " << *cols << "\n";
+  if (auto setaf = db.str("setaf"))  std::cout << "setaf: " << *setaf << "\n";
+  std::cout << "has bold: " << db.flag("bold") << "\n";
+}
+\end{verbatim}
+
+\texttt{terminfo::load} has three overloads. \texttt{load(name, paths)} reads a
+named entry from an explicit list of directories; \texttt{load(name)} uses
+\texttt{search\_paths()}; and \texttt{load()} with no arguments takes the name
+from \verb|TERM|. \texttt{search\_paths()} consults \verb|TERMINFO|,
+\verb|HOME/.terminfo|, \verb|TERMINFO_DIRS|, \verb|/etc/terminfo|,
+\verb|/lib/terminfo|, and \verb|/usr/share/terminfo| in that order. Entries are
+stored as directory trees, not hashed databases or inline environment blobs.
+
+\begin{table}[htbp]
+\centering
+\begin{tabular}{ll}
+\hline
+Query & Meaning \\
+\hline
+\texttt{e.flag("am")} & Boolean capability, true only when present and set. \\
+\texttt{e.num("colors")} & Numeric capability; \texttt{nullopt} if absent or negative. \\
+\texttt{e.str("setaf")} & String capability program; \texttt{nullopt} if absent. \\
+\texttt{e.flag\_state("xenl")} & \texttt{absent}, \texttt{present}, or \texttt{cancelled}. \\
+\texttt{e.num("cols")} & Uses the built-in name tables (flags, numbers, strings). \\
+\texttt{e.str("RGB")} & Extended capabilities are reachable by name too. \\
+\hline
+\end{tabular}
+\caption{Capability lookups on a \texttt{terminfo::Entry}. The
+\texttt{flag}/\texttt{num}/\texttt{str} overloads accept either a numeric slot
+index or a capability name; the \texttt{\_state} variants report cancelled slots.}
+\end{table}
+
+The \texttt{Entry} type also exposes indexed overloads
+(\texttt{flag(i)}, \texttt{num(i)}, \texttt{str(i)}) for callers that know the
+slot index, plus extended maps \texttt{extended\_flags},
+\texttt{extended\_numbers}, and \texttt{extended\_strings}. A capability can be
+\texttt{absent}, \texttt{present}, or \texttt{cancelled} (explicitly disabled
+by the entry), represented by \texttt{terminfo::SlotState}. Disk slots with
+negative values encode missing or cancelled data.
+
+\section{Expanding Capability Programs}
+
+String capabilities are small stack programs that produce control bytes. To
+turn one into bytes, use \texttt{terminfo::tparm} (the familiar
+parameterized-string helper) or the more general \texttt{terminfo::expand}.
+Both return a \texttt{dsl::Result<std::string, std::string\_view>}, so a bad
+program or an oversized parameter is reported rather than emitted.
+
+\begin{verbatim}
+// Expand "setaf" (set foreground) with one integer parameter.
+auto entry = dsl::terminal::terminfo::load("xterm-256color");
+if (entry.is_ok()) {
+  auto& db = entry.unwrap();
+  if (auto prog = db.str("setaf")) {
+    auto bytes = dsl::terminal::terminfo::tparm(*prog, 196);
+    if (bytes.is_ok())
+      std::cout << bytes.unwrap();   // ESC [ 3 8 ; 5 ; 1 9 6 m
+  }
+}
+
+// Long-lived uppercase variables persist across calls via ParameterState.
+dsl::terminal::terminfo::ParameterState state;
+auto again = dsl::terminal::terminfo::expand("%p1%d", {}, &state);
+\end{verbatim}
+
+\texttt{tparm} accepts at most nine parameters, each an integer or a string
+view, and a second overload taking \texttt{std::vector<int>}. \texttt{expand}
+takes a \texttt{std::array<Parameter, 9>} plus an optional
+\texttt{ParameterState*}; the \texttt{Parameter} type is a variant of
+\texttt{int64\_t} and \texttt{string\_view}. Lowercase variables and the
+operand stack start at zero on each call, while uppercase variables persist
+only when a state object is supplied. Programs and their output are capped at
+65536 bytes. Only pass programs and arguments from a trusted database: the
+bytes produced are real terminal controls.
+
+For a higher-level summary, \texttt{terminal::discover\_capabilities(backend)}
+returns a \texttt{terminal::Capabilities} record. Given a
+\texttt{terminal::Backend} (for example from
+\texttt{terminal::descriptor\_backend(input\_fd, output\_fd)}), it reports
+\texttt{interactive}, \texttt{colors()}, \texttt{true\_color()}, and
+\texttt{bracketed\_paste()}, and records a \texttt{diagnostic} string when no
+entry could be loaded. An injectable \texttt{CapabilityLoader} lets you supply
+your own entry for tests. True colour is detected from a colour count of at
+least 16777216 or an \texttt{RGB}/\texttt{Tc} capability.
+
+\section{The Typed Escape Vocabulary}
+
+Rather than concatenating raw escape strings, build operations from the
+\texttt{dsl::escape} namespaces and render them. Each namespace exposes an
+introducer constant and typed operation structs.
+
+\begin{table}[htbp]
+\centering
+\begin{tabular}{lll}
+\hline
+Namespace & Constants & Typed operations \\
+\hline
+\texttt{escape::control} & \texttt{esc}, \texttt{st} & \texttt{LineBreak} \\
+\texttt{escape::csi} & \texttt{introducer} & \texttt{CursorTo}, \texttt{CursorMove}, \texttt{Erase} \\
+\texttt{escape::sgr} & \texttt{reset}, \texttt{foreground}=38, \texttt{background}=48, \texttt{rgb}=2, \texttt{indexed}=5 & \texttt{Push}, \texttt{Pop} \\
+\texttt{escape::osc} & \texttt{introducer}, \texttt{window\_title}=2, \texttt{hyperlink}=8 & \texttt{Title}, \texttt{OpenLink}, \texttt{CloseLink} \\
+\texttt{escape::dcs} & \texttt{introducer}, \texttt{terminator} & (none; arbitrary payloads unsupported) \\
+\texttt{escape::extensions} & \texttt{bracketed\_paste\_mode}=2004, \texttt{focus\_reporting\_mode}=1004, \texttt{sgr\_mouse\_mode}=1006, \texttt{osc8\_hyperlink} & --- \\
+\hline
+\end{tabular}
+\caption{The \texttt{dsl::escape} families. CSI covers cursor and erase
+operations; SGR carries colours and attributes; OSC carries title and
+hyperlinks; DCS exposes only its framing constants.}
+\end{table}
+
+\texttt{csi::CursorTo} is one-based, \texttt{csi::CursorMove} takes a
+\texttt{Direction} and count, and \texttt{csi::Erase} combines an
+\texttt{EraseTarget} (display or line) with an \texttt{EraseMode} (to end, to
+start, or all). The SGR constants \texttt{foreground}=38, \texttt{background}=48,
+\texttt{rgb}=2, and \texttt{indexed}=5 are the numeric selectors used when
+emitting colour parameters.
+
+\section{Styled and Unicode Text}
+
+\texttt{terminal::StyledText} builds a styled document. \texttt{text()} adds
+plain text, \texttt{span(value, style)} adds styled text, \texttt{line\_break()}
+inserts a break, and \texttt{styled(outer, child)} applies an outer
+\texttt{Style} to a nested document. Every string passes through
+\texttt{terminal::sanitize\_text}, which strips control bytes and replaces
+malformed UTF-8 maximal subparts with U+FFFD. Layout is a separate operation:
+\texttt{width()} measures the widest line in display cells, and
+\texttt{wrap(columns)} hard-wraps at grapheme boundaries without splitting a
+two-cell glyph.
+
+A \texttt{terminal::Color} holds \texttt{red}, \texttt{green}, and \texttt{blue}
+channels in the range 0 to 255; out-of-range channels are rejected by the
+validating builder. A \texttt{terminal::Style} holds optional
+\texttt{foreground} and \texttt{background} colours plus the boolean
+attributes \texttt{bold}, \texttt{faint}, \texttt{italic}, \texttt{underline},
+\texttt{inverse}, and \texttt{strike}.
+
+\begin{verbatim}
+#include "LibDSL.hpp"
+#include <iostream>
+
+int main() {
+  using namespace dsl::terminal;
+  Style hot{};
+  hot.foreground = Color{255, 96, 0};
+  hot.bold = true;
+
+  StyledText doc;
+  doc.text("status: ").span("OVERHEAT", hot).line_break()
+     .text("sensor ").text("A7");
+
+  // Plain text (default) and true-colour ANSI output.
+  std::cout << doc.render(RenderMode::plain) << "\n";
+  std::cout << doc.render(RenderMode::true_color) << "\n";
+  std::cout << "width = " << doc.width() << " cells\n";
+  auto narrow = doc.wrap(8);
+  std::cout << narrow.render(RenderMode::plain) << "\n";
+}
+\end{verbatim}
+
+\texttt{render(mode, caps)} maps the requested \texttt{RenderMode} onto what
+the terminal supports. \texttt{RenderCapabilities} gates individual features
+(\texttt{true\_color}, \texttt{color256}, \texttt{ansi}, \texttt{attributes},
+\texttt{cursor}, \texttt{erase}, \texttt{hyperlinks}, \texttt{title},
+\texttt{raw}). Requesting true colour on a terminal that only reports ANSI
+falls back through colour256 to ANSI to monochrome. The palette and nearest
+colour logic are built in; \texttt{RenderMode::debug} emits a readable trace
+such as \texttt{[style fg=\#ff6000 bold]} instead of control bytes.
+
+\begin{table}[htbp]
+\centering
+\begin{tabular}{ll}
+\hline
+Mode & Output \\
+\hline
+\texttt{true\_color} & \texttt{ESC[38;2;r;g;bm} truecolour foregrounds. \\
+\texttt{color256} & \texttt{ESC[38;5;nm} indexed colours. \\
+\texttt{ansi} & 16-colour \texttt{30..37}/\texttt{90..97} parameters. \\
+\texttt{grayscale} & Nearest grey ramp entry. \\
+\texttt{monochrome} & Attributes only, no colour. \\
+\texttt{plain} & No escape bytes at all. \\
+\texttt{debug} & Human-readable \texttt{[style ...]} annotations. \\
+\hline
+\end{tabular}
+\caption{\texttt{RenderMode} values and the bytes they produce. Colour rendering
+uses \texttt{sgr::foreground}/\texttt{sgr::background} and
+\texttt{sgr::rgb}/\texttt{sgr::indexed} selectors.}
+\end{table}
+
+For a cursor-aware, stateful sequence of operations, use
+\texttt{terminal::escape::Sequence}. Its fluent methods \texttt{text},
+\texttt{line\_break}, \texttt{cursor\_to}, \texttt{cursor\_move},
+\texttt{erase}, \texttt{title}, \texttt{styled}, and \texttt{hyperlink} append
+typed operations; \texttt{render(mode, caps)} walks them, maintaining a style
+stack and emitting pushes, pops, OSC hyperlink frames, and CSI sequences.
+\texttt{normalized()} merges adjacent text, \texttt{width()} measures logical
+line width, and \texttt{operations()}/\texttt{visit()} expose the underlying
+variant for custom visitors. Raw bytes require an explicit
+\texttt{RawPermission::trusted\_terminal\_bytes} opt-in, gated separately at
+render time.
+
+\begin{verbatim}
+dsl::terminal::escape::Sequence seq;
+seq.cursor_to(1, 1)
+   .erase(dsl::escape::csi::EraseTarget::line,
+          dsl::escape::csi::EraseMode::all)
+   .styled(dsl::terminal::Style{.bold = true},
+           dsl::terminal::escape::Sequence{}.text("ready"))
+   .title("my tool");
+std::cout << seq.render(dsl::terminal::RenderMode::true_color);
+\end{verbatim}
+
+Both \texttt{StyledText} and \texttt{Sequence} can be built from an
+S-expression with \texttt{parse(source)} or \texttt{from\_sexpr(form)}. A styled
+form looks like \texttt{(styled (text "hi ") (span (fg \#ff0080) (bold)
+"world") (line))}. Sequence forms accept the same text, line, cursor, erase,
+title, style, and link operations. This makes styled output describable as
+data, which pairs well with the S-expression faculties in
+\Cref{app:libdsl-sexpr}.
+
+\section{The Mixin Tags}
+
+If you build a \texttt{dsl::DSL}, \texttt{dsl::GlobalEscapeCodes} adds typed
+aliases \texttt{StyledText}, \texttt{RenderMode}, \texttt{EscapeSequence},
+\texttt{TextColor}, and \texttt{TextStyle}, plus static helpers
+\texttt{styled\_text()}, \texttt{styled\_text(source)},
+\texttt{render\_styled\_text(value, mode)}, and \texttt{escape\_sequence()}.
+\texttt{dsl::Terminfo} adds \texttt{TerminfoEntry} and \texttt{InputDecoder}
+aliases and a static \texttt{load\_terminfo(bytes)} that parses a compiled entry
+from memory. These are thin, header-only conveniences over the namespaces
+above; for applications that only print, the namespaces are simpler.
+
+\section{Limits and Gotchas}
+
+Capability data is bounded: a compiled entry is capped at
+\texttt{max\_entry\_bytes} (128 KiB) and its string table at 2 MiB of decoded
+text. \texttt{terminfo::load} validates the magic number, name termination,
+slot counts, and extended sections, and rejects malformed or oversized files
+rather than trusting them. Capability programs and individual parameters are
+capped at 65536 bytes. Terminal names are limited to 255 bytes and must avoid
+path separators, colons, and control characters.
+
+Text is always data. \texttt{sanitize\_text} strips controls and repairs
+malformed UTF-8 before anything reaches a terminal; \texttt{display\_width}
+counts display cells using Unicode grapheme-cluster and width tables, so a
+CJK glyph is two cells. A two-cell glyph may overrun a one-cell wrap boundary
+rather than being split. Cursor parameters are bounded to the range 1 to 32767
+before allocation, and hyperlink URIs accept only \texttt{http://} and
+\texttt{https://} destinations with no whitespace.
+
+Colour channels must be in 0 to 255; RGB values outside that range throw. Raw
+escape emission is an explicit, separately gated opt-in that bypasses safe
+normalization, so reserve it for trusted bytes. The MuLL \texttt{terminal}
+standard-library package (see \Cref{app:libdsl-mull}) offers a simpler
+\texttt{Color(code, string)} that wraps strings with ANSI SGR codes 0 to 107;
+the C++ styled layer here is the fuller, width-aware alternative. Capability
+loading never sends probes and is not a substitute for checking whether output
+is actually a terminal: consult \texttt{Capabilities::interactive} and choose
+\texttt{RenderMode::plain} when writing to a file or pipe.

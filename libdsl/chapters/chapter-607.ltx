@@ -1,0 +1,311 @@
+%% chapter-607.ltx -- Rewrite Rules and Fixpoints (app:libdsl-rewrite)
+%% User guide: how to USE the dsl::Rewrite faculty of LibDSL.
+
+\section{What the Rewrite Faculty Is For}
+
+Once you have a tree from \Cref{app:libdsl-ast}, the next step in almost every
+DSL is to transform it. Constant folding, algebraic simplification, lowering,
+normalization, and peephole optimization are all rewrites: find a node that
+matches a condition, replace it with a (usually smaller or more canonical)
+node, and keep going until nothing changes. The \verb|Rewrite| faculty
+provides exactly that loop. You declare a set of rules, and the engine applies
+them repeatedly to a \verb|dsl::ASTNode| until it reaches a fixpoint, or until
+a safety cap stops it.
+
+The machinery lives in namespace \verb|dsl| and does not require you to
+derive a class. The essential handles are the single-rule factory
+\verb|dsl::rule<Tag>(pred, trans)|, the collection factory
+\verb|dsl::rewrite_set(...)|, and the \verb|.apply(tree)| method that runs
+them. The feature tag \verb|dsl::Rewrite| is a thin convenience layer: it
+adds a \verb|.rewrite(tree)| member to a \verb|dsl::DSL|-derived class that
+has a static \verb|rules| member. The free-function API is what you will use
+most.
+
+\section{The Three Handles}
+
+\begin{center}
+\begin{tabular}{lll}
+\hline
+Handle & Kind & Purpose \\
+\hline
+\texttt{dsl::rule<Tag>(pred, trans)}  & factory & Declare one rewrite rule \\
+\texttt{dsl::RewriteRule}              & type    & Holds \texttt{pred}, \texttt{trans}, \texttt{name} \\
+\texttt{.name}                         & member  & The rule's tag as \texttt{string\_view} \\
+\texttt{.try\_apply(n)}                & method  & Returns \texttt{optional<ASTNode>} \\
+\texttt{dsl::rewrite\_set(...)}        & factory & Bundle rules into a \texttt{RewriteSet} \\
+\texttt{dsl::RewriteSet}               & type    & Holds a rule tuple and an iteration cap \\
+\texttt{.rules}                        & member  & The \texttt{std::tuple} of rules \\
+\texttt{.max\_iterations}              & member  & Fixpoint cap, default 100 \\
+\texttt{.apply(root)}                  & method  & Rewrite until stable; returns a new tree \\
+\texttt{.rewrite(tree)}                & method  & Added by the \texttt{dsl::Rewrite} feature \\
+\hline
+\end{tabular}
+\end{center}
+
+A rule is a pair of callables. The predicate has the effective signature
+\verb|bool(const dsl::ASTNode&)| and decides whether the rule fires on a given
+node. The transformer has the effective signature
+\verb|dsl::ASTNode(const dsl::ASTNode&)| and produces the replacement. Both
+see the \emph{current} node by const reference, so they can inspect
+\verb|tag()|, \verb|value()|, \verb|is_leaf()|, \verb|size()|, and
+\verb|child(i)|, as described in \Cref{app:libdsl-ast}. The transformer
+returns a fresh \verb|dsl::ASTNode| by value; returning a child is fine
+because it is copied out of the tree. The \texttt{Tag} NTTP is only a human
+readable name (exposed as \verb|.name|) for logging and debugging; it does
+\emph{not} take part in matching. Matching is done entirely by your
+predicate, which is why the idiom is called matching by tag.
+
+\section{Worked Example: Double-Negation Elimination}
+
+The canonical example is removing a double negation: \verb|not(not(x))|
+becomes \verb|x|. We build a tree whose nodes are tagged \verb|"not"| and
+\verb|"var"|, declare one rule, and call \verb|.apply|.
+
+\begin{verbatim}
+#include "LibDSL.hpp"
+#include <iostream>
+
+int main() {
+    // not(not(a)) -- a tree of value-type ASTNodes.
+    auto tree = dsl::node<"not">(
+        dsl::node<"not">(
+            dsl::leaf<"var">("a")));
+
+    auto rules = dsl::rewrite_set(
+        dsl::rule<"elim-double-neg">(
+            // predicate: is this a 'not' whose first child is also 'not'?
+            [](const dsl::ASTNode& t) {
+                if (t.is_leaf() || t.tag() != "not" || t.size() == 0)
+                    return false;
+                const auto& c = t.child(0);
+                return !c.is_leaf() && c.tag() == "not" && c.size() > 0;
+            },
+            // transformer: drop both 'not' wrappers, keep the grandchild.
+            [](const dsl::ASTNode& t) {
+                return t.child(0).child(0);
+            })
+    );
+
+    auto simplified = rules.apply(tree);
+    std::cout << tree.dump() << "\n";        // (not (not (var a)))
+    std::cout << simplified.dump() << "\n";  // (var a)
+}
+\end{verbatim}
+
+Two things make this rule robust. The predicate guards every child access
+with \verb|is_leaf()| and \verb|size()| checks before calling \verb|child(0)|,
+because \verb|child(i)| is bounds-checked and would throw on a malformed
+node. And the transformer returns \verb|t.child(0).child(0)|, which is a copy
+of the innermost subtree, so the result is a well-formed independent tree.
+The fixpoint engine then runs the rule again on \verb|(var a)|, the predicate
+no longer matches, and \verb|.apply| returns.
+
+\section{How apply() Reaches a Fixpoint}
+
+\verb|RewriteSet::apply| is a bottom-up, iterative driver. One pass,
+\verb|rewrite_once|, works as follows: it first recursively rewrites all
+children, builds a new current node from those rewritten children, and then
+tries each rule on the current node in declaration order. If a rule fires,
+its result immediately becomes the new current node and the next rule in the
+same pass sees that updated node. The pass reports whether \emph{any} rule
+fired anywhere in the subtree. \verb|.apply| repeats whole passes until a
+pass reports no change, which is the fixpoint.
+
+The table below contrasts the two levers you have over this loop.
+
+\begin{center}
+\begin{tabular}{lp{7cm}}
+\hline
+Aspect & Behaviour \\
+\hline
+Traversal order & Bottom-up: children are normalized before their parent \\
+Rule order & Rules tried in the order passed to \texttt{rewrite\_set} \\
+Within one pass & A later rule sees the result of an earlier rule on the same node \\
+Stopping & Stops when a full pass makes no change (fixpoint) \\
+Safety cap & \texttt{max\_iterations} passes, default 100, then returns \\
+Return value & A new \texttt{dsl::ASTNode}; the input is not mutated \\
+\hline
+\end{tabular}
+\end{center}
+
+Because the engine is bottom-up, a rule that simplifies \verb|mul| nodes will
+simplify the deepest \verb|mul| first; a parent \verb|add| whose child was
+just reduced to a \verb|"num"| leaf is then reconsidered on the next pass.
+Nothing is mutated in place on the caller's copy: \verb|.apply| takes its
+\verb|ASTNode| argument by value, so the original tree you pass remains
+unchanged (as the first example demonstrates). This is the value-semantics
+contract of \Cref{app:libdsl-ast} applied to rewriting.
+
+\section{Worked Example: An Algebraic Simplification Set}
+
+Real optimizers use several rules at once, and the fixpoint loop lets them
+cooperate. Here is a set that folds multiplication by zero and one and
+addition of zero. Together they reduce \verb|add(0, mul(x, 1))| all the way
+to \verb|x|.
+
+\begin{verbatim}
+#include "LibDSL.hpp"
+#include <iostream>
+
+// Is 'n' a numeric leaf whose stored text equals 'v'?
+static bool is_num(const dsl::ASTNode& n, const char* v) {
+    return n.is_leaf() && n.tag() == "num" && n.value() == v;
+}
+
+int main() {
+    auto tree = dsl::node<"add">(
+        dsl::leaf<"num">(0),
+        dsl::node<"mul">(
+            dsl::leaf<"var">("x"),
+            dsl::leaf<"num">(1)));
+
+    auto rules = dsl::rewrite_set(
+        dsl::rule<"mul-zero">(
+            [](const dsl::ASTNode& t) {
+                return !t.is_leaf() && t.tag() == "mul" && t.size() == 2
+                    && (is_num(t.child(0), "0") || is_num(t.child(1), "0"));
+            },
+            [](const dsl::ASTNode&) { return dsl::leaf<"num">(0); }),
+
+        dsl::rule<"mul-one">(
+            [](const dsl::ASTNode& t) {
+                if (t.is_leaf() || t.tag() != "mul" || t.size() != 2)
+                    return false;
+                if (is_num(t.child(1), "1")) return true;  // x * 1 -> x
+                if (is_num(t.child(0), "1")) return true;  // 1 * x -> x
+                return false;
+            },
+            [](const dsl::ASTNode& t) {
+                return is_num(t.child(1), "1") ? t.child(0) : t.child(1);
+            }),
+
+        dsl::rule<"add-zero">(
+            [](const dsl::ASTNode& t) {
+                return !t.is_leaf() && t.tag() == "add" && t.size() == 2
+                    && (is_num(t.child(0), "0") || is_num(t.child(1), "0"));
+            },
+            [](const dsl::ASTNode& t) {
+                return is_num(t.child(0), "0") ? t.child(1) : t.child(0);
+            })
+    );
+
+    std::cout << tree.dump() << "\n";
+    // (add (num 0) (mul (var x) (num 1)))
+    std::cout << rules.apply(tree).dump() << "\n";
+    // (var x)
+}
+\end{verbatim}
+
+Note how the rules are declared as strictly size-decreasing transformations:
+each replacement removes at least one node. That property is what guarantees
+the loop converges quickly. The predicates are written defensively, testing
+\verb|is_leaf()| and \verb|size()| before indexing, because the engine will
+call them on every node in the tree including leaves.
+
+\section{The Rewrite Feature Tag}
+
+If you prefer a method call on your DSL object, attach \verb|dsl::Rewrite| and
+declare a static \verb|rules| member of type \verb|RewriteSet|. The mixin then
+exposes \verb|.rewrite(tree)|, which simply forwards to
+\verb|Derived::rules.apply(tree)|. This is the pattern from
+\Cref{app:libdsl-mixins} for keeping a DSL's rewrite policy inside the class.
+
+\begin{verbatim}
+#include "LibDSL.hpp"
+#include <iostream>
+
+struct Optimizer : dsl::DSL<Optimizer, dsl::AST, dsl::Rewrite> {
+    // Static policy used by the inherited .rewrite() method.
+    static inline auto rules = dsl::rewrite_set(
+        dsl::rule<"double-neg">(
+            [](const dsl::ASTNode& t) {
+                return !t.is_leaf() && t.tag() == "not" && t.size() > 0
+                    && !t.child(0).is_leaf()
+                    && t.child(0).tag() == "not" && t.child(0).size() > 0;
+            },
+            [](const dsl::ASTNode& t) { return t.child(0).child(0); })
+    );
+};
+
+int main() {
+    Optimizer o;
+    auto t = dsl::node<"not">(dsl::node<"not">(dsl::leaf<"var">("x")));
+    std::cout << o.rewrite(t).dump() << "\n";  // (var x)
+}
+\end{verbatim}
+
+The \verb|.apply| cap is a public data member, so you can raise it for very
+deep trees: \verb|Optimizer::rules.max_iterations = 1000;| before calling
+\verb|.rewrite|. The default of 100 passes is ample for normal simplifications
+but is deliberately finite, which brings us to termination.
+
+\section{Termination and Ordering}
+
+The engine has no proof that your rules terminate; it has a counter. Each
+call to \verb|.apply| performs at most \verb|max_iterations| passes and then
+returns whatever tree it has at that point. If your rules are not convergent,
+you get a partially rewritten tree, not an error. Three design habits keep
+this safe:
+
+\begin{itemize}
+  \item \textbf{Make rules monotone.} Prefer replacements that strictly shrink
+    the tree (fewer nodes) or move it toward a canonical form. Shrinking rules
+    are guaranteed to reach a fixpoint because tree size is finite and
+    bounded below.
+
+  \item \textbf{Avoid oscillation and growth.} A pair of rules that convert
+    \verb|a| to \verb|b| and \verb|b| back to \verb|a| will spin until the cap;
+    a rule that always adds nodes never settles. There is no cycle detection
+    and no convergence exception.
+
+  \item \textbf{Order rules from specific to general.} Within a pass, rules
+    are tried in declaration order and each sees the current node produced by
+    earlier rules. Put narrow rules first. If two rules can both fire on the
+    same shape, the earlier one wins that pass.
+\end{itemize}
+
+Because matching is by the predicate rather than by the rule name, you can
+compose sophisticated conditions. \verb|dsl::predicate| from
+\Cref{app:libdsl-pipeline} and the enum-keyed dispatch of
+\Cref{app:libdsl-pattern} are useful when a rule's condition is itself a
+combination of smaller tests, though the rule predicate itself is just a
+\verb|bool(const ASTNode&)| callable.
+
+\section{Limits and Gotchas}
+
+\begin{itemize}
+  \item \textbf{No structural pattern matching or bindings.} Unlike a term
+    rewriter or an e-graph, a rule sees only one node and its immediate
+    children; you hand-write all inspection in the predicate. There is no
+    variable binding, no wildcard, and no multi-node context match. For
+    equality-based rewriting with equivalence classes, see
+    \Cref{app:libdsl-sexpr} and \Cref{ch:equality-saturation}; for first-order
+    terms and unification, see \Cref{app:libdsl-grammars}.
+
+  \item \textbf{Bottom-up only.} The engine always rewrites children first. A
+    rule that needs to act on a parent before its children (for example to
+    push a negation downward) must be expressed across multiple passes or as
+    its own bottom-up step; there is no top-down mode.
+
+  \item \textbf{Non-convergence is silent.} Hitting \verb|max_iterations|
+    returns the current tree with no warning or exception. If a result looks
+    suspiciously unreduced, check for an oscillating or growing rule and
+    consider lowering the cap during debugging to make the problem obvious.
+
+  \item \textbf{Guard every child access.} \verb|child(i)| throws
+    \verb|std::out_of_range| on an invalid index. Predicates run on every
+    node, including leaves, so always test \verb|is_leaf()| and \verb|size()|
+    first. The transformer runs only on a matched node, but the same care
+    applies.
+
+  \item \textbf{The tag is a name, not a matcher.} \verb|rule<"foo">| does
+    not select \verb|"foo"| nodes; it only labels the rule for logging. All
+    selection is in the predicate, typically \verb|t.tag() == "..."|.
+
+  \item \textbf{It operates on value-type AST trees only.} The
+    \verb|dsl::rewrite_set| / \verb|dsl::rule| faculty rewrites
+    \verb|dsl::ASTNode| objects. It is separate from the S-expression rewrite
+    banks under \texttt{rwbank/} used by MuLL graph reduction
+    (\Cref{app:libdsl-mull}) and from the e-graph instruction selection of
+    \Cref{app:libdsl-isa}. Do not confuse the two kinds of ``rewrite rule''.
+\end{itemize}

@@ -1,0 +1,307 @@
+\section{Orientation: Two Very Different Faculties}
+
+This appendix chapter groups two faculties that share nothing but the fact
+that both are standalone, free-type subsystems rather than CRTP members.
+\texttt{Visitors} gives you schema-derived dispatch over \texttt{ASTNode}
+trees: you declare which node tags exist, provide one handler per tag, and get
+a checked visitor that walks a tree in preorder or postorder.
+\texttt{StaticRegularExpressions} gives you a compile-time byte regular
+expression engine and a buffered binary stream for reading and writing
+low-level protocols. Both are marked in a \texttt{dsl::DSL<...>} declaration
+by empty-mixin feature tags; the handles you call live directly in namespace
+\texttt{dsl}. Include \texttt{LibDSL.hpp} once (or your wrapper header) and
+there is nothing to link. See \Cref{app:libdsl-intro} for this two-layer API
+and \Cref{app:libdsl-ast} for the \texttt{ASTNode} values that visitors
+consume.
+
+Visitors are the structured alternative to hand-written \texttt{if} chains on
+\texttt{node.tag()}; static regular expressions are the byte-level complement
+to the character-level combinator parser of \Cref{app:libdsl-parsing} and the
+\texttt{IO} abstraction of \Cref{app:libdsl-io}. Where a parser combinator
+(see \Cref{ch:parser-combinators}) works on typed values from a character
+stream, \texttt{StaticRegex} works on all 256 byte values and is compiled into
+a Thompson NFA at compile time.
+
+\section{Schema-Derived Visitor Dispatch}
+
+The central idea is a \emph{schema}: a description of the set of AST tags a
+visitor is allowed to see. You build a schema as an ordinary \texttt{ASTNode}
+tree, using the \texttt{dsl::node<"...">} and \texttt{dsl::leaf<"...">}
+helpers of \Cref{app:libdsl-ast}. The visitor scans that tree, collects every
+distinct tag, and requires one handler per tag. This turns "did I forget a
+node kind?" from a runtime surprise into a constructor-time error.
+
+The public handles are:
+
+\begin{itemize}
+\item \texttt{dsl::on<Tag>(fn)} -- creates a \texttt{VisitorCase<Tag, F>}. The
+compile-time string \texttt{Tag} (a \texttt{dsl::FixedString} NTTP) is the tag
+this case handles. The callable may take either \texttt{(Node\&)} or
+\texttt{(dsl::ASTTag<Tag>, Node\&)}; the latter form lets one generic lambda
+know which tag it is serving. \texttt{ASTTag<Tag>::value} exposes the tag
+text.
+\item \texttt{dsl::derive\_visitor(schema, cases...)} -- builds an
+\texttt{dsl::ASTVisitor<...>} from a runtime \texttt{ASTNode} schema and a
+pack of cases. Its constructor throws \texttt{std::invalid\_argument} if any
+schema tag lacks a handler.
+\item \texttt{ASTVisitor::visit(node)} -- dispatches a single node; throws
+\texttt{std::invalid\_argument} if the node's tag is not in the schema.
+\item \texttt{ASTVisitor::walk(node, order)} -- visits the whole subtree.
+\texttt{order} is \texttt{dsl::VisitOrder::Preorder} (the default) or
+\texttt{dsl::VisitOrder::Postorder}.
+\end{itemize}
+
+Dispatch is generated from the case pack at compile time but validated against
+the runtime schema, so it is both fast and safe. If you prefer the coverage
+check to be a compile-time \texttt{static\_assert}, there is a second path:
+build a structural schema type with \texttt{dsl::ASTSchema<Tag, Children...>}
+via the helper \texttt{dsl::ast\_schema<Tag>(children...)}, then call
+\texttt{dsl::compile\_visitor(schemaType, cases...)}. An overload
+\texttt{compile\_visitor(runtimeSchema, cases...)} also exists for an
+\texttt{ASTNode} schema. Both routes end in the same \texttt{ASTVisitor}.
+
+\section{A First Worked Example: Prefix and Postfix Rendering}
+
+The following program builds a tiny arithmetic AST with tags \texttt{add},
+\texttt{mul}, and \texttt{num}. A single visitor, walked twice with different
+orders, prints first prefix and then postfix (Reverse Polish) notation. The
+schema lists all three tags, so the constructor accepts the three cases.
+
+\begin{verbatim}
+#include "LibDSL.hpp"
+#include <iostream>
+#include <string>
+
+int main() {
+    using namespace dsl;
+
+    // The schema declares every tag the visitor may encounter.
+    ASTNode schema = node<"add">(
+        node<"mul">(leaf<"num">("0"), leaf<"num">("0")),
+        leaf<"num">("0"));
+
+    std::string out;
+    auto visitor = derive_visitor(schema,
+        on<"add">([&](ASTNode&)       { out += "+ "; }),
+        on<"mul">([&](ASTNode&)       { out += "* "; }),
+        on<"num">([&](ASTNode& n)     { out += n.value() + " "; }));
+
+    ASTNode expr = node<"add">(
+        node<"mul">(leaf<"num">("2"), leaf<"num">("3")),
+        leaf<"num">("4"));
+
+    visitor.walk(expr, VisitOrder::Preorder);
+    std::cout << "prefix : " << out << "\n";   // + * 2 3 4
+    out.clear();
+
+    visitor.walk(expr, VisitOrder::Postorder);
+    std::cout << "postfix: " << out << "\n";   // 2 3 * 4 +
+
+    // A single dispatch, and the schema guard in action.
+    ASTNode stray = leaf<"sub">("1");
+    try {
+        visitor.visit(stray);                 // "sub" is not in the schema
+    } catch (const std::invalid_argument& e) {
+        std::cout << "rejected: " << e.what() << "\n";
+    }
+}
+\end{verbatim}
+
+Two things are worth noting. First, the handlers receive a mutable
+\texttt{ASTNode\&}, so a visitor may rewrite the tree in place (for example a
+constant-folding pass) as well as read it. Second, \texttt{walk} calls
+\texttt{visit} on every node in the chosen order, so a postorder walk is the
+natural shape for bottom-up computations such as evaluation or code
+generation. If you pass a case pack that omits one schema tag,
+\texttt{derive\_visitor} throws immediately with a message naming the missing
+tag.
+
+\section{Compile-Time Byte Regular Expressions}
+
+\texttt{dsl::StaticRegex<"...">} is a Thompson NFA compiled from a
+compile-time string template argument. The program is built in a
+\texttt{static constexpr} member, and a \texttt{static\_assert} rejects an
+invalid pattern at compile time. It operates on all 256 byte values, including
+NUL, which makes it suitable for binary data rather than just text. There are
+no capture groups; the engine reports positions, not submatches.
+
+The supported pattern syntax is listed here verbatim so the metacharacters are
+unambiguous:
+
+\begin{verbatim}
+grouping         ( ... )        alternation      a|b
+any byte         .              begin / end     ^   $
+char class       [a-z] [^0-9]  ranges          [0-9A-F]
+quantifiers      *   +   ?     escaped bytes   \xHH  \0  \n  \r  \t
+literal escape   \\  \[  \]  \*  \+  ...
+\end{verbatim}
+
+Because the source is a C++ string used as an NTTP, a regex byte escape such
+as \texttt{\textbackslash xHH} must be written with a doubled backslash in the
+C++ literal, e.g. \texttt{StaticRegex<"MSX\textbackslash\textbackslash x01">}.
+The static methods on \texttt{StaticRegex<"...">} are:
+
+\begin{itemize}
+\item \texttt{prefix(std::span<const std::byte>, start = 0)} -- returns a
+\texttt{std::optional<std::size\_t>} holding the end index of the longest
+match anchored at \texttt{start}, or empty if there is none.
+\item \texttt{search(span, start = 0)} -- returns a
+\texttt{std::optional<RegexMatch>}, the first match at or after
+\texttt{start}.
+\item \texttt{matches(span)} -- \texttt{true} when a prefix match consumes the
+whole span.
+\item \texttt{matches(std::string\_view)} -- convenience overload for text.
+\end{itemize}
+
+\texttt{dsl::RegexMatch} is a small struct with \texttt{begin}, \texttt{end},
+and a \texttt{size()} method returning \texttt{end - begin}. Anchors
+\texttt{\^{}} and \texttt{\$} match the beginning and end of the buffer;
+\texttt{matches} is effectively a full-buffer anchored check.
+
+\section{The Buffered Binary Stream}
+
+\texttt{dsl::BinaryStream} is a byte buffer with a cursor. Its public surface
+is:
+
+\begin{itemize}
+\item \texttt{bytes} -- the \texttt{std::vector<std::byte>} storage, and
+\texttt{pos} -- the current cursor. A constructor takes a
+\texttt{std::span<const std::byte>} to read existing data.
+\item \texttt{eof()} -- whether \texttt{pos} has reached the end.
+\item \texttt{read(count)} -- returns a \texttt{std::span<const std::byte>}
+view of the next \texttt{count} bytes and advances \texttt{pos}; throws
+\texttt{std::out\_of\_range} on EOF.
+\item \texttt{write(span)} -- appends bytes. Views returned by \texttt{read}
+and \texttt{next} stay valid only until the stream's storage changes.
+\item \texttt{next<Regex>()} -- finds a token with
+\texttt{StaticRegex<Regex>::prefix} at the cursor and returns it as an
+optional span; throws \texttt{std::runtime\_error} if the regex matched empty
+input (which would not advance the cursor).
+\item \texttt{read\_integer<T>(order)} and
+\texttt{write\_integer<T>(value, order)} -- unsigned integer I/O with
+\texttt{dsl::ByteOrder::Little} (default) or \texttt{dsl::ByteOrder::Big}.
+\item \texttt{load(IO<Backend>\&, limit)} and \texttt{save(IO<Backend>\&)} --
+move bytes through the \texttt{IO} abstraction of \Cref{app:libdsl-io}.
+\end{itemize}
+
+Together, \texttt{StaticRegex} and \texttt{BinaryStream} let you validate and
+consume a byte protocol without writing a hand-rolled scanner: use a regex to
+recognise a token, \texttt{next<Regex>()} to consume it, and
+\texttt{read\_integer} for fixed-width fields.
+
+\section{A Second Worked Example: Validating a Byte Protocol}
+
+This example builds a framed record -- a start tag, a big-endian 16-bit
+length, an ASCII-digit payload, and an end tag -- then re-parses it. A static
+regex validates the payload token and reads it atomically, while a second
+regex checks the whole frame shape.
+
+\begin{verbatim}
+#include "LibDSL.hpp"
+#include <cstdint>
+#include <iostream>
+#include <span>
+#include <string>
+
+int main() {
+    using namespace dsl;
+
+    // Build the frame: 0x02 | len (big-endian u16) | digits | 0x03.
+    BinaryStream frame;
+    frame.write_integer<std::uint8_t>(0x02);
+    frame.write_integer<std::uint16_t>(3, ByteOrder::Big);
+    const char digits[] = "123";
+    frame.write(std::as_bytes(std::span(digits, 3)));
+    frame.write_integer<std::uint8_t>(0x03);
+
+    // Re-parse from a fresh stream over the same bytes.
+    BinaryStream in(std::span<const std::byte>(frame.bytes));
+    auto start = in.read_integer<std::uint8_t>();
+    auto len   = in.read_integer<std::uint16_t>(ByteOrder::Big);
+
+    using Digits = StaticRegex<"[0-9]+">;
+    auto token = in.next<"[0-9]+">();
+    if (!token || token->size() != len)
+        throw std::runtime_error("bad payload length");
+
+    // The token is a byte span; validate its content explicitly.
+    if (!Digits::matches(*token))
+        throw std::runtime_error("non-digit payload");
+    std::string text(reinterpret_cast<const char*>(token->data()),
+                     token->size());
+
+    auto end = in.read_integer<std::uint8_t>();
+    std::cout << "start=" << int(start) << " payload=" << text
+              << " end=" << int(end) << "\n";
+
+    // A full-buffer shape check and a search for the digit run.
+    using Frame = StaticRegex<"\\x02..[0-9]+\\x03">;
+    std::cout << "frame ok? " << Frame::matches(frame.bytes) << "\n";
+    auto hit = Digits::search(frame.bytes);
+    if (hit) std::cout << "digits at " << hit->begin << "\n";
+}
+\end{verbatim}
+
+Observe how \texttt{next<"[0-9]+">()} combines matching and consumption: it
+uses \texttt{prefix} internally, so the token is always anchored at the
+cursor. The \texttt{Frame} regex uses \texttt{\textbackslash x02} and
+\texttt{\textbackslash x03} byte escapes plus \texttt{..} for the two length
+bytes; \texttt{matches} requires the pattern to consume the entire buffer.
+Because \texttt{StaticRegex} works on bytes, the digit class \texttt{[0-9]+}
+and the raw tag bytes all live in the same alphabet.
+
+\begin{tabular}{lll}
+\hline
+Handle & Purpose & Result \\
+\hline
+\texttt{StaticRegex<"...">::prefix} & longest anchored match & optional end index \\
+\texttt{StaticRegex<"...">::search} & first match anywhere & optional \texttt{RegexMatch} \\
+\texttt{StaticRegex<"...">::matches} & full-buffer check & \texttt{bool} \\
+\texttt{BinaryStream::next<Regex>} & match and consume a token & optional byte span \\
+\texttt{BinaryStream::read\_integer} & fixed-width unsigned field & integer \texttt{T} \\
+\texttt{BinaryStream::write\_integer} & fixed-width unsigned field & void \\
+\texttt{BinaryStream::load/save} & bridge to \texttt{IO<Backend>} & bytes in/out \\
+\hline
+\end{tabular}
+
+\section{Limits, Gotchas, and Troubleshooting}
+
+\begin{itemize}
+\item \texttt{StaticRegex} has no captures, no backreferences, no lookaround,
+and no lazy quantifiers. It is a Thompson NFA for byte recognition, not a full
+regular-expression engine. An invalid pattern is a compile-time
+\texttt{static\_assert} failure.
+\item Regex byte escapes are written with a doubled backslash in the C++
+string literal; a single backslash would be consumed by the C++ lexer, not the
+regex compiler.
+\item \texttt{prefix} is anchored at \texttt{start}; \texttt{search} scans
+forward; \texttt{matches} demands a full-buffer match. Choosing the wrong one
+is the most common source of "why did my pattern not fire".
+\item \texttt{BinaryStream::next<Regex>()} throws if the pattern matches empty
+input, because that would leave the cursor unmoved. Token regexes must always
+be able to consume at least one byte.
+\item Views returned by \texttt{read} and \texttt{next} are borrowed from
+\texttt{bytes}. Any \texttt{write} or \texttt{write\_integer} that reallocates
+the vector invalidates them; copy into an owning container before appending.
+\item \texttt{read\_integer}/\texttt{write\_integer} are constrained to
+unsigned integral types. Use \texttt{ByteOrder::Big} explicitly for
+network-order fields; the default is little-endian.
+\item Visitor handlers receive \texttt{ASTNode\&}. \texttt{derive\_visitor}
+throws if the schema has a tag with no case, and \texttt{visit} throws if a
+node carries a tag outside the schema. Duplicate cases are harmless but only
+the first matching case runs.
+\item \texttt{walk} visits every node, including inner nodes, in the chosen
+order. It does not short-circuit; if you need to prune a subtree, call
+\texttt{visit} selectively from your own traversal.
+\end{itemize}
+
+\section{Related Faculties}
+
+For the \texttt{ASTNode} value type and the \texttt{node}/\texttt{leaf}
+helpers, see \Cref{app:libdsl-ast}; for destructive rule-based rewriting that
+a visitor might orchestrate, see \Cref{app:libdsl-rewrite}. For the
+\texttt{IO<Backend>} transport that \texttt{BinaryStream::load/save} uses, see
+\Cref{app:libdsl-io}. For the character-level \texttt{parser},
+\texttt{ParsecInput}, and combinators that complement these byte regexes, see
+\Cref{app:libdsl-parsing} and \Cref{ch:parser-combinators}. For the wider role
+of embedded DSLs in language tooling, see \Cref{ch:dsl-internal}.

@@ -1,0 +1,486 @@
+\section{Orientation: Two Faculties, One Interchange Language}
+
+LibDSL treats S-expressions as its universal interchange notation for trees,
+rewrite rules, grammars, and instruction tiles. Two feature tags mark these
+faculties in a \texttt{dsl::DSL<...>} declaration: \texttt{SExpressions} and
+\texttt{EqualitySaturation}. Like the other standalone faculties described in
+\Cref{app:libdsl-intro}, their \texttt{Mixin} bases are empty markers: the
+handles you actually call are free types and free functions in namespace
+\texttt{dsl}, not member functions of your derived DSL class. You include the
+umbrella header \texttt{LibDSL.hpp} once (or, as recommended, through your own
+thin wrapper header) and the whole subsystem is available. There is nothing to
+link and no build step.
+
+The two faculties split a clean pipeline. \texttt{SExpr} is a small value type
+for atoms and lists, with parsing, printing, matching, substitution, and a
+compact binary encoding. \texttt{EGraph} is an equality graph: it stores many
+equivalent forms of an expression at once, grows them with rewrite rules via
+\texttt{saturate}, and lets you pull out a cheapest representative with
+\texttt{extract}. This is the applied counterpart of the equality-saturation
+theory developed in \Cref{ch:equality-saturation}: congruence closure, e-classes,
+and extraction are exposed directly as a usable C++ API. A major real client of
+this same machinery is instruction selection (see \Cref{ch:instruction-selection}
+and \Cref{app:libdsl-isa}).
+
+Everything in this chapter is a user-facing handle. We describe what to call
+and what comes back; we do not describe how the union-find or hash-consing is
+implemented internally.
+
+\section{What an S-Expression Is}
+
+An \texttt{SExpr} is either an atom or a list. Its four public data members are
+\texttt{is\_atom} (a \texttt{bool}), \texttt{text} (a \texttt{std::string}),
+\texttt{items} (a \texttt{std::vector<SExpr>}), and \texttt{quoted} (a
+\texttt{bool}). You normally construct values through two static factories
+rather than by filling the fields by hand:
+
+\begin{itemize}
+\item \texttt{SExpr::atom(text, quoted = false)} builds an atom. If \texttt{text}
+is empty, or contains whitespace, parentheses, a quote, a semicolon, or a
+backslash, the factory automatically sets \texttt{quoted} so that printing is
+unambiguous.
+\item \texttt{SExpr::list(items)} builds a list from a vector of children.
+\end{itemize}
+
+\texttt{SExpr} has a defaulted \texttt{operator==}, so two expressions compare
+structurally by value. The member \texttt{dump()} returns the canonical textual
+form: a list prints as \texttt{(a b c)}, an unquoted atom prints as its text,
+and a quoted atom is wrapped in double quotes with escapes for newline,
+carriage return, tab, double quote, and backslash. Empty atoms print as
+\texttt{""}.
+
+Quoted atoms matter because they are treated as \emph{data}, not as pattern
+variables or operator heads. A quoted atom whose text begins with \texttt{?} is
+still just a literal string; an unquoted atom beginning with \texttt{?} is a
+pattern variable (see \Cref{app:libdsl-grammars} for the term-level equivalent
+and the matching rules below).
+
+\section{Parsing and Bounded Parsing}
+
+Three free functions turn text into \texttt{SExpr} values, all in namespace
+\texttt{dsl}:
+
+\begin{itemize}
+\item \texttt{parse\_sexpressions(text)} returns a
+\texttt{std::vector<SExpr>}, one entry per top-level form in the string.
+\item \texttt{parse\_sexpr(text)} returns exactly one \texttt{SExpr} and throws
+\texttt{std::invalid\_argument} if the text does not contain precisely one
+form.
+\item \texttt{parse\_bounded\_sexpr(text, limits)} parses exactly one form
+while enforcing resource limits supplied through an \texttt{SExprLimits}.
+\end{itemize}
+
+The reader understands whitespace, \texttt{;} line comments, parentheses for
+lists, and double-quoted atoms with the escapes \texttt{\textbackslash n},
+\texttt{\textbackslash r}, \texttt{\textbackslash t}, \texttt{\textbackslash\textbackslash},
+and \texttt{\textbackslash "}. It throws \texttt{std::invalid\_argument} on
+unterminated lists, stray closing parentheses, bad escapes, and nesting beyond
+its depth cap.
+
+\texttt{SExprLimits} carries three \texttt{std::size\_t} fields with defaults:
+\texttt{max\_bytes = 1024*1024}, \texttt{max\_nodes = 65536}, and
+\texttt{max\_depth = 128}. Use \texttt{parse\_bounded\_sexpr} whenever the
+input arrives from outside the application, for example from a file, a socket,
+or a user-supplied rule file. The depth is additionally clamped to at most 512.
+The unbounded \texttt{parse\_sexpr} is convenient for trusted, in-source
+literals but has no byte or node budget of its own.
+
+\section{Conversion To and From AST Nodes}
+
+S-expressions bridge directly to the value-type AST of \Cref{app:libdsl-ast}.
+Two adapters handle the round trip:
+
+\begin{itemize}
+\item \texttt{ast\_to\_sexpr(const ASTNode\&)} turns an \texttt{ASTNode} into a
+list whose first item is the node tag; a leaf adds its value as a second atom.
+\item \texttt{sexpr\_to\_ast(const SExpr\&)} rebuilds an \texttt{ASTNode}. An
+atom becomes a leaf tagged \texttt{"atom"}; a list must have an atom head, and
+a two-item list with an atom second item becomes a leaf carrying that value.
+\end{itemize}
+
+A useful consequence is that \texttt{EGraph::add} accepts an \texttt{ASTNode}
+directly (it calls \texttt{ast\_to\_sexpr} internally), and
+\texttt{EGraph::extract\_ast} returns an \texttt{ASTNode} built from the
+extracted S-expression. This lets you move a tree from the AST faculty into an
+e-graph and back without writing a converter.
+
+\section{Pattern Matching and Substitution}
+
+\texttt{SExprBindings} is a \texttt{std::unordered\_map<std::string, SExpr>}.
+Two functions use it:
+
+\begin{itemize}
+\item \texttt{match\_sexpr(pattern, subject, bindings)} returns \texttt{true}
+when \texttt{subject} matches \texttt{pattern}. An unquoted atom whose text
+starts with \texttt{?} and has
+length greater than one is a pattern variable: its first occurrence binds the
+subject and later occurrences require equality with the bound value.
+\item \texttt{substitute\_sexpr(term, bindings)} returns a copy of \texttt{term}
+with every unquoted pattern variable replaced by its bound \texttt{SExpr}.
+Quoted atoms are never substituted.
+\end{itemize}
+
+These are the S-expression-level pattern tools. They are intentionally simple:
+no segment variables, no backtracking hints, and no rewrite engine. The
+egress into real rewriting goes through \texttt{sexpr\_rule} and \texttt{EGraph},
+described below. Pattern variables must be reused consistently; a variable that
+appears twice must bind to structurally equal subjects.
+
+\section{A First Worked Example}
+
+The following program builds an expression, prints it, parses it back, checks
+structural equality, converts it to an \texttt{ASTNode} and back, and finally
+exercises matching and substitution. It is complete C++20.
+
+\begin{verbatim}
+#include "LibDSL.hpp"
+#include <cassert>
+#include <iostream>
+#include <string>
+
+int main() {
+    using namespace dsl;
+
+    // Build (add (mul (num 2) (var x)) (num 1)) by hand.
+    // Note that leaves are two-item lists, not bare atoms, so that the
+    // AST round-trip below reproduces the expression exactly.
+    SExpr two  = SExpr::atom("2");
+    SExpr one  = SExpr::atom("1");
+    SExpr x    = SExpr::list({ SExpr::atom("var"), SExpr::atom("x") });
+    SExpr mul  = SExpr::list({ SExpr::atom("mul"),
+                               SExpr::list({ SExpr::atom("num"), two }), x });
+    SExpr expr = SExpr::list({ SExpr::atom("add"), mul,
+                               SExpr::list({ SExpr::atom("num"), one }) });
+
+    std::string text = expr.dump();
+    std::cout << text << "\n";
+    // (add (mul (num 2) (var x)) (num 1))
+
+    // Parsing is the inverse of printing.
+    SExpr back = parse_sexpr(text);
+    assert(back == expr);
+
+    // Quoted atoms are data, even when they look like variables.
+    SExpr literal = SExpr::atom("?not-a-variable", true);
+    std::cout << literal.dump() << "\n";   // "?not-a-variable"
+
+    // Round-trip through the AST faculty.
+    ASTNode tree = sexpr_to_ast(expr);
+    std::cout << tree.dump() << "\n";
+    assert(ast_to_sexpr(tree) == expr);
+
+    // Match a pattern with a variable, then substitute.
+    SExpr pattern = parse_sexpr("(add ?lhs (num 1))");
+    SExprBindings bindings;
+    bool ok = match_sexpr(pattern, expr, bindings);
+    assert(ok);
+    SExpr templ = parse_sexpr("(wrap ?lhs)");
+    std::cout << substitute_sexpr(templ, bindings).dump() << "\n";
+
+    // Bounded parse for untrusted input.
+    SExprLimits limits; limits.max_nodes = 1024; limits.max_depth = 32;
+    SExpr safe = parse_bounded_sexpr(text, limits);
+    assert(safe == expr);
+}
+\end{verbatim}
+
+Note that every handle is used unqualified thanks to
+\texttt{using namespace dsl;}. In production code you may prefer explicit
+\texttt{dsl::} qualification, especially where \texttt{match\_sexpr} could be
+confused with the term-level \texttt{dsl::match\_term} of
+\Cref{app:libdsl-grammars}.
+
+\section{Compact Bytecode Encoding}
+
+\texttt{encode\_sexpr(const SExpr\&)} returns a
+\texttt{std::vector<std::uint8\_t>} containing a versioned, bounded binary
+form. The four-byte header is the ASCII bytes \texttt{MSX} followed by the
+version byte \texttt{1}. Each node then carries a one-byte tag (\texttt{0}
+plain atom, \texttt{1} quoted atom, \texttt{2} list) and a little-endian
+32-bit length. Atoms append their raw bytes; lists encode only their child
+count and then the children recursively.
+
+\texttt{decode\_sexpr(const std::vector<std::uint8\_t>\&)} is the strict
+inverse. It validates the header, rejects trailing bytes, unknown tags,
+truncated payloads, list lengths that cannot fit in the remaining bytes, and
+nesting beyond 512 levels, throwing \texttt{std::invalid\_argument} on any
+problem. This encoding is handy for caching parsed rules or shipping a term
+between processes; it is deliberately not a general object serializer (for
+that, see the user-defined codecs in \Cref{app:libdsl-io}).
+
+\section{Declaring Rewrite Rules}
+
+Rewrites are S-expressions too. \texttt{sexpr\_rule} parses one form into an
+\texttt{ERewriteRule}, a struct with three fields: \texttt{name} (a
+\texttt{std::string}), \texttt{lhs} (an \texttt{SExpr}), and \texttt{rhs} (an
+\texttt{SExpr}). Two source syntaxes are accepted:
+
+\begin{itemize}
+\item \texttt{(rewrite name lhs rhs)} -- a named rule, e.g.
+\texttt{(rewrite double-as-add (double ?x) (add ?x ?x))}.
+\item \texttt{(= lhs rhs)} or \texttt{(=> lhs rhs)} -- an equivalence or a
+directed rewrite with the operator name used as the rule name.
+\end{itemize}
+
+\texttt{sexpr\_rule} has two overloads: one takes a parsed \texttt{SExpr}, the
+other takes a \texttt{std::string\_view} and parses it with
+\texttt{parse\_sexpr}. \texttt{sexpr\_rules(source)} parses a whole file's
+worth of forms into a \texttt{std::vector<ERewriteRule>}.
+
+Pattern variables are unquoted atoms starting with \texttt{?}, for example
+\texttt{?x} or \texttt{?lhs}. Validation is strict: every list must begin with
+a literal (non-variable) operator head, and every variable on the right-hand
+side must also occur on the left-hand side. A rule that invents a fresh
+variable on the right throws \texttt{std::invalid\_argument}. The low-level
+helpers \texttt{is\_pattern\_variable} and \texttt{validate\_eterm} are public
+if you build rules programmatically, but \texttt{saturate} re-validates every
+rule itself, so you do not need to call them by hand.
+
+The rewrite banks under \path{rwbank/} in the source tree use exactly this
+syntax. For example, \path{rwbank/mull.sexpr} contains directed MuLL AST
+reductions such as \texttt{(rewrite true-and ... ?right)}, and
+\path{rwbank/mull-native.sexpr} uses \texttt{(select ...)} instruction tiles.
+Those banks are consumed by the MuLL runtime described in
+\Cref{app:libdsl-mull}; here they simply illustrate that a rule file is plain
+S-expressions you can load with \texttt{sexpr\_rules}.
+
+\section{The E-Graph Handle}
+
+\texttt{dsl::EGraph} is the central object. \texttt{EClassId} is an alias for
+\texttt{std::size\_t} and names an equivalence class. An \texttt{EMatch} pairs
+a \texttt{root} \texttt{EClassId} with an \texttt{ESubstitution} (an
+\texttt{unordered\_map<std::string, EClassId>}) recording how pattern
+variables were bound.
+
+The public calls you will use most are:
+
+\begin{itemize}
+\item \texttt{add(...)} inserts a ground expression and returns its
+\texttt{EClassId}. Three overloads accept an \texttt{SExpr}, a
+\texttt{std::string\_view} (parsed with \texttt{parse\_sexpr}), or an
+\texttt{ASTNode}. You cannot add a term that still contains unbound pattern
+variables; doing so throws.
+\item \texttt{equivalent(a, b)} returns whether two ids currently denote the
+same e-class.
+\item \texttt{matches(pattern, limit = 100000)} returns a
+\texttt{std::vector<EMatch>} of all places the pattern matches.
+\item \texttt{node\_count()} and \texttt{class\_count()} report graph size.
+\item \texttt{when\_equal(a, b, rewriter)} invokes a callback with the graph
+and the merged class only when \texttt{a} and \texttt{b} are equivalent.
+\item \texttt{find}, \texttt{unite}, and \texttt{rebuild} are public for
+advanced, manual use; ordinary saturation calls \texttt{rebuild} for you.
+\end{itemize}
+
+The key semantic guarantee: applying a rule inserts its right-hand side into
+the graph and merges the matched e-class with the new node. It \emph{never
+deletes} alternatives. This is what makes an e-graph different from the
+destructive, fixpoint rewrite of \Cref{app:libdsl-rewrite}: you keep every
+candidate form and decide later which one is best.
+
+\section{Saturation}
+
+\texttt{saturate(rules, limits, on\_match)} repeatedly applies every rule to
+every current match until the graph stops changing or a budget is exhausted.
+The arguments are:
+
+\begin{itemize}
+\item \texttt{rules}: a \texttt{std::vector<ERewriteRule>}.
+\item \texttt{limits}: a \texttt{SaturationLimits} with \texttt{iterations =
+30}, \texttt{nodes = 100000}, and \texttt{matches = 100000} by default.
+\item \texttt{on\_match}: an optional
+\texttt{std::function<void(const ERewriteRule\&, const EMatch\&)>} called
+after each successful application, useful for logging or tracing.
+\end{itemize}
+
+It returns a \texttt{SaturationResult} with \texttt{stop}, \texttt{iterations},
+\texttt{applications}, and a convenience \texttt{saturated()} predicate.
+\texttt{stop} is a \texttt{SaturationStop} enumerator:
+\texttt{Saturated} (a full pass made no change), \texttt{IterationLimit},
+\texttt{NodeLimit}, or \texttt{MatchLimit}. Always inspect \texttt{stop} when
+completeness matters: a result that stopped on a limit may have missed
+equivalences that a larger budget would have found.
+
+Bounds are important because a rule such as associativity can grow an
+e-graph without limit. \texttt{SaturationLimits} caps iterations, total
+e-nodes, and total rule applications; the node cap is enforced during
+insertion so a runaway rule returns \texttt{NodeLimit} instead of exhausting
+memory. Supply pure, semantically valid rules: a rule that is not a true
+equivalence will silently merge expressions that are not actually equal.
+
+\section{Extraction and a Worked Optimization}
+
+\texttt{extract(EClassId)} chooses a finite, minimum-node representative of an
+e-class: it computes a lowest cost (fewest nodes) expression for every class
+and rebuilds one from the root. If the class has no finite expression it throws
+\texttt{std::runtime\_error}. \texttt{extract\_ast(EClassId)} returns the same
+choice as an \texttt{ASTNode}. Because extraction minimizes node count rather
+than a user-defined cost, it favours structurally smaller terms; if you need a
+domain-specific cost model, walk the extracted alternatives yourself or use
+the specialized selector of \Cref{app:libdsl-isa}.
+
+Here is a complete, self-contained saturation: we start with
+\texttt{(double x)}, add the rule that doubling equals adding a value to
+itself, saturate, verify the two forms are equivalent, and extract the
+cheapest representative.
+
+\begin{verbatim}
+#include "LibDSL.hpp"
+#include <cassert>
+#include <iostream>
+#include <vector>
+
+int main() {
+    using namespace dsl;
+
+    EGraph graph;
+    EClassId x = graph.add("x");
+    EClassId r = graph.add("(double x)");
+
+    std::vector<ERewriteRule> rules = {
+        sexpr_rule("(= (double ?x) (add ?x ?x))")
+    };
+
+    SaturationResult report = graph.saturate(rules);
+    std::cout << "stop=" << static_cast<int>(report.stop)
+              << " iterations=" << report.iterations
+              << " applications=" << report.applications << "\n";
+    assert(report.saturated());
+
+    // The two forms now live in the same e-class.
+    EClassId add = graph.add("(add x x)");
+    assert(graph.equivalent(r, add));
+
+    // Which representative does the extractor prefer?
+    std::cout << "best: " << graph.extract(r).dump() << "\n";
+    std::cout << "nodes=" << graph.node_count()
+              << " classes=" << graph.class_count() << "\n";
+
+    // Extraction back into the AST faculty.
+    ASTNode tree = graph.extract_ast(r);
+    std::cout << tree.dump() << "\n";
+}
+\end{verbatim}
+
+In this example \texttt{(add x x)} and \texttt{(double x)} both have two
+nodes once you count the operator head, so the extractor keeps the first
+discovered minimum-cost form; the exact printed representative is an
+implementation choice, and both are provably equal in the graph.
+
+\section{Instruction Selection: A Real Client}
+
+The equality-saturation faculty is not only a teaching example. The instruction
+catalog of \Cref{app:libdsl-isa} uses the very same \texttt{EGraph},
+\texttt{sexpr\_rule}, and \texttt{saturate} calls to explore equivalent
+machine-level expressions before choosing cheap instructions. The pattern
+(reproduced from \path{instr/README.md}) is:
+
+\begin{verbatim}
+#include "LibDSL.hpp"
+// Load an ISA catalog; the selector consumes the saturated e-graph.
+auto db = dsl::isa::load("rv64");
+
+dsl::EGraph g;
+auto x = g.add("x");
+auto r = g.add("(double x)");
+g.saturate({ dsl::sexpr_rule("(= (double ?x) (add ?x ?x))") });
+
+// selectInstructions(db, g, root, class, sources, tiles) enumerates
+// matches currently in the graph and returns a dependency-ordered plan.
+// See the catalog chapter for the full signature and tile format.
+\end{verbatim}
+
+The catalog documentation is explicit about the discipline this requires:
+call \texttt{graph.saturate} with your equivalences and limits \emph{first},
+and check the stop reason if completeness matters. The selector rebuilds
+congruence and considers all matching alternatives currently in the graph,
+including nested patterns. Inputs are already available virtual registers, you
+supply pure and semantically valid rules, and you use a single value class for
+the whole expression. This shared workflow is why the S-expression and
+e-graph API is worth learning once: the same graph feeds optimization,
+instruction selection, and the MuLL graph reductions of
+\Cref{app:libdsl-mull}.
+
+\begin{figure}[htbp]
+\centering
+\begin{tikzpicture}[tome diagram]
+  \node[tome box] (term) at (0,2.6) {\texttt{(double x)}};
+  \node[tome box dark] (ec) at (0,1.1) {e-class of \texttt{r}};
+  \node[tome box] (a) at (-3.0,-0.4) {\texttt{(double x)}};
+  \node[tome box accent] (b) at (3.0,-0.4) {\texttt{(add x x)}};
+  \node[tome box] (ext) at (0,-1.9) {\texttt{extract(r)}: cheapest form};
+  \draw[tome arrow] (term) -- (ec);
+  \draw[tome arrow] (ec.south west) -- (a.north);
+  \draw[tome arrow] (ec.south east) -- (b.north);
+  \draw[tome arrow] (ec) -- (ext);
+\end{tikzpicture}
+\caption{One e-class holds both \texttt{(double x)} and \texttt{(add x x)}
+after saturation; extraction selects a minimum-node representative.}
+\end{figure}
+
+\section{API Summary}
+
+\begin{tabular}{ll}
+\hline
+Handle & What it gives you \\
+\hline
+\texttt{SExpr::atom / SExpr::list} & Atom and list constructors \\
+\texttt{SExpr::dump} & Canonical textual form \\
+\texttt{parse\_sexpr / parse\_sexpressions} & Text to one or many forms \\
+\texttt{parse\_bounded\_sexpr + SExprLimits} & Budgeted parse of untrusted text \\
+\texttt{ast\_to\_sexpr / sexpr\_to\_ast} & Bridge to \texttt{ASTNode} \\
+\texttt{match\_sexpr / substitute\_sexpr} & Variable binding and replacement \\
+\texttt{encode\_sexpr / decode\_sexpr} & Versioned binary round trip \\
+\texttt{sexpr\_rule / sexpr\_rules} & Parse equivalence or rewrite rules \\
+\texttt{EGraph::add} & Insert a ground expression, get an \texttt{EClassId} \\
+\texttt{EGraph::saturate} & Grow equivalences, return \texttt{SaturationResult} \\
+\texttt{EGraph::equivalent / matches} & Query the graph \\
+\texttt{EGraph::extract / extract\_ast} & Cheapest representative \\
+\hline
+\end{tabular}
+
+\section{Limits, Gotchas, and Troubleshooting}
+
+Keep the following in mind when something does not behave as expected.
+
+\begin{itemize}
+\item \texttt{parse\_sexpr} throws on anything other than exactly one form. If
+you have a rule file with many forms, use \texttt{parse\_sexpressions} or
+\texttt{sexpr\_rules}, not \texttt{parse\_sexpr}.
+\item The \texttt{ast\_to\_sexpr}/\texttt{sexpr\_to\_ast} pair is not a perfect
+inverse for arbitrary S-expressions. A bare atom used as a non-head child of a
+list is rebuilt as a leaf tagged \texttt{atom} and comes back wrapped as
+\texttt{(atom ...)}. Keep trees in the AST shape of \Cref{app:libdsl-ast} --
+lists with an atom head whose children are themselves lists, or two-item leaf
+lists -- whenever you rely on an exact round trip.
+\item A pattern variable is an \emph{unquoted} atom starting with \texttt{?}.
+If your data literally contains such a token, construct it with
+\texttt{SExpr::atom(text, true)} so it stays data.
+\item \texttt{EGraph::add} rejects expressions containing unbound variables.
+Add ground terms only; variables belong in \texttt{sexpr\_rule} patterns.
+\item A rewrite rule must have a literal operator head at the root of every
+list, and its right-hand side may not introduce new variables. Violations
+throw \texttt{std::invalid\_argument} during \texttt{sexpr\_rule} or, for
+hand-built rules, during \texttt{saturate}.
+\item \texttt{saturate} that stops on \texttt{IterationLimit},
+\texttt{NodeLimit}, or \texttt{MatchLimit} is not saturated. Increase the
+relevant \texttt{SaturationLimits} field, or simplify the rule set. Rules
+that are not true equalities corrupt the result silently.
+\item \texttt{extract} minimizes node count only. It is not a cost model with
+weights, and it throws if the e-class has no finite representative.
+\item The reader rejects malformed input with exceptions; wrap parsing of
+external data in a \texttt{try/catch} for \texttt{std::invalid\_argument}.
+\item \texttt{SExpr}, \texttt{EGraph}, and \texttt{ERewriteRule} are ordinary
+value objects with no hidden global state; there is nothing to initialize or
+tear down between runs.
+\end{itemize}
+
+\section{Related Faculties}
+
+For destructive, fixpoint rewriting of a single tree see
+\Cref{app:libdsl-rewrite}; for value-type AST construction see
+\Cref{app:libdsl-ast}. For user-defined serialization codecs that could carry
+\texttt{encode\_sexpr} bytes see \Cref{app:libdsl-io}; for term-level
+unification and graph reduction that reuse the same \texttt{?variable}
+convention see \Cref{app:libdsl-grammars}. For the instruction-selection
+client and ISA catalogs see \Cref{app:libdsl-isa}, and for the MuLL runtime
+whose rewrite banks load these rules see \Cref{app:libdsl-mull}.

@@ -1,0 +1,293 @@
+% chapter-603.ltx -- Pipelines and Predicate Operators
+% Appendix AB. Pipeline (operator|, dsl::pipe, wrap), Operators
+% (dsl::predicate, &, |, !), transformation chains, validators, examples.
+
+\section{The Two Faculties at a Glance}
+
+Two of the smallest and most frequently used faculties in LibDSL are
+\verb|dsl::Pipeline| and \verb|dsl::Operators|. They solve different problems
+that happen to look similar from the outside, because both are about combining
+callables. A \emph{pipeline} takes a value and pushes it through a sequence of
+transformations, each stage feeding the next. A \emph{predicate operator}
+takes one or more boolean tests and combines them into a new boolean test.
+Both are built from tiny wrapper objects in namespace \verb|dsl|, and both are
+usable either through a \verb|dsl::DSL| object or as free functions. The
+composition mechanism behind the DSL object was covered in
+\Cref{app:libdsl-mixins}; this chapter is about the handles themselves.
+
+The distinction matters because the two faculties reuse the same
+\verb+operator|+ name for different purposes -- a pipeline stage is joined to a
+value with \verb+|+, and two predicates are joined with \verb+|+ as a
+disjunction. The compiler keeps them apart by type: a pipeline stage is a
+\verb|dsl::PipeStage| and a predicate is a \verb|dsl::Predicate|. You rarely
+need to name those wrapper types; you build them with the factories
+\verb|dsl::pipe| and \verb|dsl::predicate|.
+
+\section{Pipelines: wrap, pipe, and the chaining operator}
+
+A pipeline has three handles, and it is worth naming each one before using
+them together. The \verb|wrap| helper is a static member contributed by the
+\verb|dsl::Pipeline| mixin. It "lifts" a value into a pipeline; in practice it
+returns the value unchanged, so its purpose is to give you a clean starting
+point for a chain. The stage factory \verb|dsl::pipe(f)| wraps any callable
+\verb|f| as a \verb|dsl::PipeStage|. The chaining operator is a free function
+template in namespace \verb|dsl|:
+
+\begin{verbatim}
+template <typename T, typename F>
+constexpr auto operator|(T&& val, dsl::PipeStage<F> stage) {
+    return stage.fn(std::forward<T>(val));
+}
+\end{verbatim}
+
+You are not expected to write that operator; it is part of the header. The
+reason to know it exists is argument-dependent lookup. Because
+\verb|dsl::PipeStage| lives in namespace \verb|dsl|, an expression like
+\verb+value | dsl::pipe(f)+ finds the operator automatically even when you
+have not written \verb|using namespace dsl|. That is also why the pipeline
+works on \emph{any} value: the left operand is unconstrained. A bare
+\verb+10 | dsl::pipe(...)+ is valid with no DSL object in sight. Chaining is
+left-to-right, so \verb+v | pipe(f) | pipe(g)+ computes \verb|g(f(v))|. Each
+stage may change the type: a chain can start with an \verb|int| and end with a
+\verb|std::string|.
+
+The \verb|constexpr| on the operator means a pipeline of constexpr-friendly
+stages can be evaluated at compile time. Generic lambdas are the usual choice
+for stages because they accept whatever the previous stage produced.
+
+\section{Predicate Operators: predicate, conjunction, disjunction, negation}
+
+The \verb|dsl::Operators| faculty is about building validators. The factory
+\verb|dsl::predicate(f)| wraps a callable \verb|f| returning \verb|bool| as a
+\verb|dsl::Predicate|. That wrapper defines three composition operators, so
+predicates can be combined with familiar boolean syntax. The
+\verb|dsl::Operators| mixin also contributes a static \verb|make_pred| member,
+which is simply a named, in-object spelling of the same factory. The table
+below lists the three operators.
+
+\begin{center}
+\begin{tabular}{lp{0.30\linewidth}p{0.36\linewidth}}
+\hline
+Composition & Operator & Meaning for a candidate value \\
+\hline
+Conjunction & ampersand (\texttt{\&}) & Both predicates must pass;
+\texttt{is\_positive \& is\_even} accepts 4, rejects 3 and $-2$. \\
+Disjunction & pipe (the vertical-bar operator) & At least one predicate must
+pass; useful for "either of two shapes". \\
+Negation & exclamation mark (\texttt{!}) & Inverts a predicate;
+\texttt{!is\_even} accepts odd values. \\
+\hline
+\end{tabular}
+\end{center}
+
+The composition is short-circuit and value-based: \verb|a & b| calls both
+tests on the same candidate and returns their logical \verb|and|;
+\verb+a | b+ returns their logical \verb|or|; \verb|!a| returns the negation.
+Because the result of a composition is itself a \verb|dsl::Predicate|, you can
+keep composing: \verb|positive & even & small| is a single three-way
+validator, and \verb+positive | !even+ combines a disjunction with a negation.
+Composition copies the underlying callables by value, which is why capturing
+small state (a bound limit, for instance) works cleanly.
+
+One subtlety follows from the implementation: \verb|&| and \verb+|+ require a
+\verb|dsl::Predicate| on \emph{both} sides. You cannot write
+\verb|predicate(f) & some_plain_lambda|, because the right operand is not a
+predicate wrapper. Wrap every leaf with \verb|dsl::predicate| (or
+\verb|make_pred|) first, then combine. Negation
+\verb|!| is unary and works on a single wrapper.
+
+\section{Worked Example: A Transformation Chain and Composed Validators}
+
+The first worked example puts both faculties in one small program. It declares
+an otherwise-empty DSL that selects \verb|dsl::Pipeline| and
+\verb|dsl::Operators|, then uses a transformation chain and several composed
+predicates. Every line is ordinary C++20; compile it with the command from
+\Cref{app:libdsl-intro}.
+
+\begin{verbatim}
+#include "LibDSL.hpp"
+#include <iostream>
+
+struct Numbers : dsl::DSL<Numbers, dsl::Pipeline, dsl::Operators> {};
+
+int main() {
+    Numbers n;
+
+    // (1) Transformation chain (Pipeline). Stages run left to right.
+    int r = Numbers::wrap(10)
+          | dsl::pipe([](int x){ return x * 2; })    // 20
+          | dsl::pipe([](int x){ return x + 1; })    // 21
+          | dsl::pipe([](int x){ return x - 1; });   // 20
+    std::cout << "chain = " << r << "\n";            // 20
+
+    // (2) Composable predicates via the in-DSL factory (Operators).
+    auto positive = n.make_pred([](int x){ return x > 0; });
+    auto even     = n.make_pred([](int x){ return x % 2 == 0; });
+    auto small    = n.make_pred([](int x){ return x < 100; });
+
+    auto valid  = positive & even & small;   // conjunction chain
+    auto either = positive | !even;          // disjunction + negation
+
+    std::cout << std::boolalpha;
+    for (int x : {4, -2, 7, 200}) {
+        std::cout << x << " valid=" << valid(x)
+                  << " either=" << either(x) << "\n";
+    }
+}
+\end{verbatim}
+
+Read the results: \verb|valid| is true only for 4 (positive, even, and below
+100); 7 is positive but odd, $-2$ is even but not positive, and 200 is too
+large. \verb|either| is true for 4 (positive), 7 (positive), and 200
+(positive), and false for $-2$ (neither positive nor odd -- it is negative and
+even). The point of the example is that \verb|valid| and \verb|either| are
+\emph{values}: you build a validator once and reuse it freely, exactly as you
+would reuse a function object.
+
+\section{Worked Example: Filtering and Validating Records}
+
+The second worked example is the more realistic one: a validator assembled
+once and used both to filter a collection and to gate a transformation chain.
+This is the pattern the faculty is designed for -- centralised rules, applied
+uniformly. Note that the transformation chain uses the free \verb|dsl::pipe|
+on a plain \verb|std::string|, with no \verb|wrap| and no DSL object involved.
+
+\begin{verbatim}
+#include "LibDSL.hpp"
+#include <cctype>
+#include <string>
+#include <vector>
+#include <iostream>
+
+struct Records : dsl::DSL<Records, dsl::Operators> {
+    // Build one reusable validator from composable predicates.
+    static auto valid_name() {
+        auto nonempty = Records::make_pred(
+            [](const std::string& s){ return !s.empty(); });
+        auto alpha = Records::make_pred([](const std::string& s){
+            for (unsigned char c : s)
+                if (!std::isalpha(c)) return false;
+            return true;
+        });
+        auto shortish = Records::make_pred(
+            [](const std::string& s){ return s.size() <= 12; });
+        return nonempty & alpha & shortish;
+    }
+};
+
+int main() {
+    std::vector<std::string> names =
+        {"ada", "grace", "x9", "", "linus", "a-very-long-name"};
+
+    auto ok = Records::valid_name();
+
+    // Filter: keep only the records the validator accepts.
+    std::vector<std::string> good;
+    for (const auto& s : names)
+        if (ok(s)) good.push_back(s);
+
+    // Transformation chain applied to each accepted record.
+    for (const auto& s : good) {
+        auto tagged = s
+            | dsl::pipe([](std::string t){ return "[" + t + "]"; })
+            | dsl::pipe([](std::string t){ return t + " ok"; });
+        std::cout << tagged << "\n";
+    }
+    // Prints: [ada] ok / [grace] ok / [linus] ok
+}
+\end{verbatim}
+
+The validator rejects the empty string (fails \verb|nonempty|), \verb|"x9"|
+(fails \verb|alpha|, since \verb|9| is not a letter), and the very long name
+(fails \verb|shortish|). The three remaining names pass. The
+\verb|unsigned char c : s| loop and \verb|std::isalpha| from \verb|<cctype>|
+are there to keep the character classification well-defined; they have nothing
+to do with LibDSL but are good C++ hygiene. Because \verb|ok| is a single
+composed \verb|dsl::Predicate|, the filter loop reads almost like prose.
+
+\section{Building Chains and Validators}
+
+The two examples suggest a general recipe that scales well:
+
+\begin{enumerate}
+\item Wrap each elementary test with \verb|dsl::predicate| (or
+\verb|make_pred|), giving it a name. Keep tests small and single-purpose.
+\item Combine the named predicates with \verb|&|, \verb+|+, and \verb|!| into
+one validator object. Store it if you will reuse it; build it inline if not.
+\item For transformations, lift the starting value with \verb|wrap| (optional,
+it is a no-op) and append \verb|dsl::pipe| stages. Let each stage own exactly
+one step.
+\item Apply the validator with a normal call, \verb|ok(candidate)|, and feed
+accepted values into the transformation chain.
+\end{enumerate}
+
+A few design notes follow from the header's behaviour. Stages and test
+callables are copied into the wrappers, so avoid capturing expensive state by
+value in a hot loop; capture cheap scalars or references with care. Every
+composition produces a new type, so a validator built from many predicates has
+a long type name -- store it in \verb|auto| and do not try to spell it. And
+because the chaining operator is a template on the left operand's type, a
+pipeline is type-checked stage by stage; a mismatch (a stage returning the
+wrong type for the next stage) is reported at compile time, which is usually
+what you want.
+
+It is also worth contrasting pipelines with the deferred and error-aware
+helpers in \Cref{app:libdsl-values}. A pipeline is eager: each stage runs as
+soon as the value reaches it. If you need to postpone the whole computation,
+reach for \verb|dsl::Lazy|; if a stage can fail, reach for
+\verb|dsl::Result| and chain with \verb|and_then| instead of \verb|pipe|.
+Combining a validator with a pipeline, as above, is the idiomatic way to keep
+"is this input acceptable" separate from "compute the output".
+
+\section{Comparison at a Glance}
+
+The table below contrasts the two faculties so the naming overlap does not
+trip you up. Both revolve around a factory and an operator, but the wrapper
+type and the result are different.
+
+\begin{center}
+\begin{tabular}{lp{0.43\linewidth}p{0.43\linewidth}}
+\hline
+& Pipeline & Predicate operators \\
+\hline
+Faculty tag & \texttt{dsl::Pipeline} & \texttt{dsl::Operators} \\
+Factory & \texttt{dsl::pipe(f)} & \texttt{dsl::predicate(f)} / \texttt{make\_pred(f)} \\
+Wrapper type & \texttt{dsl::PipeStage} & \texttt{dsl::Predicate} \\
+Left operand & Any value & Another predicate \\
+Operator & the pipe operator (chaining) & \texttt{\&}, the pipe operator,
+\texttt{!} \\
+Result & A transformed value & A \texttt{bool} (a new predicate) \\
+Member helper & \texttt{wrap()} lift & \texttt{make\_pred()} factory \\
+\hline
+\end{tabular}
+\end{center}
+
+\subsection{Limits and Gotchas}
+
+\begin{itemize}
+\item \textbf{Wrap both sides.} Composing a \verb|dsl::Predicate| with a bare
+lambda is a type error. Wrap every elementary test with
+\verb|dsl::predicate| first.
+\item \textbf{\texttt{wrap()} is a no-op.} It exists to start a chain cleanly;
+it does not convert, validate, or copy-protect anything. A bare value chains
+with \verb|dsl::pipe| just as well.
+\item \textbf{The pipe operator is overloaded.} \verb+a | b+ means "chain a
+through stage b" when the right side is a \verb|PipeStage|, and "logical or"
+when both sides are predicates. The compiler disambiguates by type; a puzzling
+error usually means one operand is not the wrapper you intended.
+\item \textbf{Callables are copied.} Composed validators and stages own copies
+of their lambdas. Stateful callables with side effects are copied, not shared;
+keep leaves pure where you can.
+\item \textbf{No exception or error channel.} A pipeline propagates exceptions
+from a stage, but has no \verb|Result|-like error type; use
+\Cref{app:libdsl-values} for fallible chains.
+\item \textbf{ADL-dependent.} The chaining operator is found through the
+\verb|dsl::PipeStage| argument. If you hide the stage behind an unrelated
+wrapper type, the operator may no longer be visible -- keep stages as
+\verb|dsl::pipe| results.
+\end{itemize}
+
+The next faculty, \Cref{app:libdsl-pattern}, also builds a value once and
+reuses it -- but instead of a chain of transformations, it builds a
+compile-time dispatch table. Where a pipeline answers "what happens to this
+value", pattern matching answers "which handler applies to this key".

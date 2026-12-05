@@ -1,0 +1,295 @@
+% chapter-604.ltx -- Compile-Time Pattern Matching
+% Appendix AC. PatternMatch, dsl::match/when/otherwise, pattern<"...">
+% NTTP strings, enum-keyed dispatch, a state machine, constexpr notes.
+
+\section{What Compile-Time Pattern Matching Gives You}
+
+Many small DSLs need a dispatch table: given a key -- an enum value, an
+integer code, or a string -- decide which handler to run. Writing that as a
+\verb|switch| is fine until the cases need to return different-shaped results,
+carry extra arguments, or match text patterns. The \verb|dsl::PatternMatch|
+faculty provides a table you assemble once and call repeatedly, with the cases
+resolved by the compiler rather than by a chain of runtime comparisons.
+
+The first thing to know, because it changes how you reach for the faculty, is
+that \verb|dsl::PatternMatch| is an empty presence-marker tag. Listing it in a
+\verb|dsl::DSL<...>| declaration records that your DSL uses this faculty but
+adds no methods to your derived type. The real API is a set of free functions
+in namespace \verb|dsl|: \verb|dsl::match|, \verb|dsl::when|, and
+\verb|dsl::otherwise|. They are always available after including the header,
+whether or not you declare a DSL object at all. This is the opt-in pattern from
+\Cref{app:libdsl-mixins} in its purest form, and \Cref{app:libdsl-intro}
+explains why several tags work this way. If you want enum keys, the enum
+reflection helpers in \Cref{app:libdsl-enum} complement this chapter nicely,
+but they are not required for the dispatch itself.
+
+\section{The Dispatch Table: match, when, otherwise}
+
+You build a table by passing clauses to \verb|dsl::match|. Each clause is one
+of three kinds, summarised below.
+
+\begin{center}
+\begin{tabular}{lp{0.32\linewidth}p{0.34\linewidth}}
+\hline
+Clause & Key form & Fires when \\
+\hline
+\texttt{dsl::when<K>(h)} & An enum value or integral constant & The dispatch
+key equals \texttt{K} \\
+\texttt{dsl::when<dsl::pattern<"...">>(h)} & A string-pattern type & The whole
+input string matches the pattern \\
+\texttt{dsl::otherwise(h)} & Fallback, no key & No \texttt{when} clause matched \\
+\hline
+\end{tabular}
+\end{center}
+
+\verb|dsl::match| returns a \verb|dsl::MatchTable| object that stores the
+clauses in a \verb|std::tuple|. You dispatch by calling the table like a
+function: \verb|table(key, args...)|. Clauses are tried in order, and the first
+matching \verb|when| wins; if none matches, the \verb|otherwise| clause runs.
+Handlers must all return a common type (or all return \verb|void|), because the
+table computes a single result type from all of them.
+
+One detail is important enough to state on its own, because it is the source of
+most initial confusion. Every handler is invoked as \verb|handler(key, args...)|:
+the dispatch key is always the handler's \emph{first} argument, followed by any
+extra arguments you passed to the table. If you call \verb|table(color)| with no
+extra arguments, a handler such as \verb|[](auto key){ ... }| is exactly right.
+If you call \verb|table(state, event)|, every handler must accept two
+arguments, for example \verb|[](auto state, auto event){ ... }|. Mixing
+arities between the call and the handlers is a compile error. The
+state-machine example later in this chapter shows the two-argument form.
+
+\section{Enum-Keyed and String-Pattern Dispatch}
+
+The first worked example builds two tables: one keyed on enum constants, one
+keyed on NTTP string patterns. Both are ordinary C++20 and compile with the
+one-line command from \Cref{app:libdsl-intro}. Notice that no
+\verb|dsl::DSL| object is needed -- \verb|dsl::match| and friends are free
+functions.
+
+\begin{verbatim}
+#include "LibDSL.hpp"
+#include <string_view>
+#include <iostream>
+
+enum class Token { Ident, Number, End };
+
+// (1) Enum-keyed dispatch. The key is the handler's first argument.
+auto describe = dsl::match(
+    dsl::when<Token::Ident> ([](auto){ return "identifier"; }),
+    dsl::when<Token::Number>([](auto){ return "number";     }),
+    dsl::otherwise          ([](auto){ return "other";      })
+);
+
+// (2) NTTP string-pattern dispatch.
+auto classify = dsl::match(
+    dsl::when<dsl::pattern<"[0-9]+">>([](auto){ return "digits";  }),
+    dsl::when<dsl::pattern<"[a-z]+">>([](auto){ return "letters"; }),
+    dsl::otherwise                  ([](auto){ return "mixed";   })
+);
+
+int main() {
+    std::cout << describe(Token::Number) << "\n";              // number
+    std::cout << describe(Token::End) << "\n";                 // other
+
+    std::cout << classify(std::string_view{"12345"}) << "\n";  // digits
+    std::cout << classify(std::string_view{"hello"}) << "\n";  // letters
+    std::cout << classify(std::string_view{"a1"})   << "\n";  // mixed
+}
+\end{verbatim}
+
+In the enum table, \verb|when<Token::Number>| is value-based: it fires when the
+key compares equal to \verb|Token::Number|. The \verb|otherwise| clause catches
+everything else, which is why \verb|describe(Token::End)| returns
+\verb|"other"|. In the second table, each \verb|when| carries a
+\verb|dsl::pattern<"...">| type instead of a value; the dispatch input is a
+string, and a clause fires when the \emph{entire} input matches its pattern.
+So \verb|"12345"| matches \verb|"[0-9]+"|, \verb|"hello"| matches
+\verb|"[a-z]+"|, and \verb|"a1"| matches neither and falls through to
+\verb|"mixed"|.
+
+\section{String Patterns as NTTPs}
+
+A \verb|dsl::pattern<"[0-9]+">| is a string pattern baked into a type. The
+string literal is passed as a non-type template parameter through a small
+helper, \verb|dsl::FixedString|, which makes the characters available at
+compile time. That is what lets the matcher run in a \verb|constexpr| context
+and lets the compiler inline the whole decision.
+
+The pattern language is a deliberately small, regex-like subset rather than a
+full regular-expression engine. It supports the tokens below. Matching is
+always anchored: the pattern must consume the whole input string.
+
+\begin{center}
+\begin{tabular}{lp{0.55\linewidth}}
+\hline
+Token & Meaning \\
+\hline
+\texttt{.} & Any single character \\
+\texttt{[abc]} & Character class: one of the listed characters \\
+\texttt{[a-z]} & Range within a class \\
+\texttt{*} & Zero or more of the preceding item \\
+\texttt{+} & One or more of the preceding item \\
+\hline
+\end{tabular}
+\end{center}
+
+A leading caret and a trailing dollar sign are accepted but carry no special
+meaning here, since matching is already anchored at both ends; treat them as
+decorative. There is no alternation, grouping, backreference, or escape
+sequence. If you need a real regular expression, this is not it -- keep
+patterns simple and use a standalone regex faculty such as the one in
+\Cref{app:libdsl-visitors} for byte protocols. The limited subset is the
+point: it is small enough to evaluate entirely at compile time.
+
+Because \verb|matches| is a \verb|static constexpr| member, you can also use a
+pattern directly as a compile-time predicate:
+
+\begin{verbatim}
+static_assert(dsl::pattern<"[0-9]+">::matches("12345"));
+static_assert(!dsl::pattern<"[0-9]+">::matches("12a"));
+\end{verbatim}
+
+\section{Worked Example: A State Machine}
+
+The second worked example is a small state machine. It dispatches on the
+current state (an enum key) and passes the incoming event as an extra
+argument, so handlers take two arguments. The table is stored once as a static
+member and reused on every event.
+
+\begin{verbatim}
+#include "LibDSL.hpp"
+#include <string_view>
+#include <iostream>
+
+enum class State { Idle, Running, Done };
+
+struct Machine : dsl::DSL<Machine, dsl::PatternMatch> {
+    State state = State::Idle;
+
+    // Handlers receive (key, extra-args...) = (state, event).
+    inline static const auto step = dsl::match(
+        dsl::when<State::Idle>([](auto, std::string_view ev){
+            return ev == "start" ? State::Running : State::Idle;
+        }),
+        dsl::when<State::Running>([](auto, std::string_view ev){
+            return ev == "stop" ? State::Done : State::Running;
+        }),
+        dsl::otherwise([](auto cur, std::string_view){ return cur; })
+    );
+
+    void send(std::string_view ev) { state = step(state, ev); }
+};
+
+int main() {
+    Machine m;                       // starts in Idle
+    m.send("start");                 // Idle -> Running
+    m.send("noise");                 // Running -> Running (no match on event)
+    m.send("stop");                  // Running -> Done
+    std::cout << "final = " << static_cast<int>(m.state) << "\n";  // 2
+}
+\end{verbatim}
+
+Here the dispatch key is the \verb|State|, and the extra argument is the event
+string. The \verb|Idle| handler moves to \verb|Running| on \verb|"start"|; the
+\verb|Running| handler moves to \verb|Done| on \verb|"stop"|; any other state
+is left unchanged by \verb|otherwise|. Because we call \verb|step(state, ev)|
+with two arguments, every handler takes two arguments -- including
+\verb|otherwise|, which ignores the event and returns the current state.
+
+This is also the place to clear up a trap in the header's own documentation.
+The quick "FULL EXAMPLES" block at the top of \verb|LibDSL.hpp| contains a
+state-machine sketch whose handlers take a single event argument while the
+table is called with both a state and an event. As written, that sketch does
+not compile: the dispatcher passes the key as an additional first argument, so
+a one-argument handler cannot be invoked with two arguments. The in-code
+documentation above \verb|WhenClause| and \verb|MatchTable| is the accurate
+reference; the corrected, compiling form is the one above. In general, treat
+the top-of-file examples as orientation sketches and the per-struct comments
+as the authoritative signature.
+
+\section{Constexpr and Zero-Overhead Notes}
+
+The whole faculty is \verb|constexpr|-friendly. \verb|dsl::match|,
+\verb|dsl::when|, \verb|dsl::otherwise|, and the table's call operator are all
+\verb|constexpr|, and \verb|pattern<"...">::matches| is a
+\verb|static constexpr| function. A table built from captureless,
+constexpr-friendly handlers can therefore be evaluated at compile time:
+
+\begin{verbatim}
+constexpr auto table = dsl::match(
+    dsl::when<1>([](auto){ return 10; }),
+    dsl::when<2>([](auto){ return 20; }),
+    dsl::otherwise([](auto){ return -1; })
+);
+static_assert(table(1) == 10);
+static_assert(table(99) == -1);
+\end{verbatim}
+
+At runtime there is no virtual dispatch, no type erasure, and no heap
+allocation for the table itself: the clauses are held in a \verb|std::tuple|
+and the result in a \verb|std::optional|. The clause types, the keys, and the
+pattern strings are all fixed at compile time, so an optimising compiler can
+inline the dispatch into straight-line comparisons. This is "zero overhead"
+in the sense that you pay for exactly the comparisons the cases require,
+not for an indirection mechanism -- it is not a promise of a single
+instruction, and handlers with side effects or heavy bodies cost what they
+cost. The constexpr path is most useful for tables whose handlers return
+small compile-time constants, such as opcode metadata or lookup codes.
+
+\section{Choosing Keys and Combining With Other Faculties}
+
+Two kinds of key cover most needs, and the choice is usually obvious:
+
+\begin{center}
+\begin{tabular}{lp{0.42\linewidth}p{0.42\linewidth}}
+\hline
+& Enum / integral key & String pattern \\
+\hline
+Clause & \texttt{dsl::when<Color::Red>(h)} &
+\texttt{dsl::when<dsl::pattern<"[0-9]+">>(h)} \\
+Dispatch input & An enum value or integer & A \texttt{std::string\_view} \\
+Match rule & Equality with the key & Whole-input pattern match \\
+Typical use & States, tokens, opcodes, command codes & Classifying text tokens \\
+\hline
+\end{tabular}
+\end{center}
+
+You can freely combine a match table with the other faculties. A pipeline from
+\Cref{app:libdsl-pipeline} can feed values into a dispatch, and handlers can
+return \verb|dsl::Result| values from \Cref{app:libdsl-values} to signal
+failure. The tables themselves are just values: store them in \verb|auto|,
+pass them around, and keep them \verb|const|. Where enum keys are involved,
+the enum-name and enum-cast helpers in \Cref{app:libdsl-enum} let you move
+between strings and the enum constants used as keys.
+
+\subsection{Limits and Gotchas}
+
+\begin{itemize}
+\item \textbf{Handlers receive \texttt{(key, args...)}.} The dispatch key is
+always the first handler argument. A mismatch between the call's arity and the
+handlers' arity is a compile error; this is the single most common mistake.
+\item \textbf{Handlers need a common return type.} All handlers in one table
+must return values with a \texttt{std::common\_type}, or all return
+\texttt{void}. Mixing unrelated return types fails to compile.
+\item \textbf{Always provide \texttt{otherwise} (or guarantee a match).} If no
+\texttt{when} clause matches and there is no \texttt{otherwise}, the call
+throws \texttt{std::runtime\_error} with the message \emph{"dsl::match: no
+clause matched and no otherwise"}.
+\item \textbf{First match wins.} Clauses are tried in order. Put more specific
+patterns before more general ones, or a broad \texttt{pattern<".*">}-style
+clause can shadow the cases below it.
+\item \textbf{String matching is whole-input and limited.} Patterns are
+anchored and support only \texttt{.}, classes, ranges, \texttt{*}, and
+\texttt{+}. There is no grouping or alternation.
+\item \textbf{The tag adds no methods.} \texttt{dsl::PatternMatch} is a
+presence marker; do not expect \texttt{match} to appear as a member of your
+DSL class. Call \texttt{dsl::match} directly.
+\item \textbf{Thread safety is fine for const tables.} A \verb|const| table
+whose handlers are pure is safe to call concurrently; tables with mutable
+captured state need your own synchronisation.
+\end{itemize}
+
+The next chapter, \Cref{app:libdsl-values}, stays with the theme of "a value
+built once and used many times" but turns to data rather than dispatch:
+deferred computation, optional values, explicit errors, and memoisation.

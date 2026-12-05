@@ -37,6 +37,8 @@ COMPILER_APPENDICES := tome-qsynth.ltx tome-scheme-vm.ltx tome-xenusynth.ltx \
                        xenusynth/README.md \
                        $(shell find xenusynth/src -name '*.cr') \
                        $(wildcard xenusynth/examples/*.xns)
+LIBDSL_APPENDIX := tome-libdsl.ltx $(wildcard libdsl/chapters/*.ltx) \
+                   libdsl/PLAN.md
 
 ## Default engine
 LATEXMK := latexmk
@@ -44,7 +46,7 @@ ENGINE  := -lualatex
 
 all: pdf
 
-pdf $(PDF): $(LTX) $(EXTENSIONS) $(CLASS) $(SUPPORT) $(CHAPTERS) $(AUROCKS) $(COMPILER_APPENDICES) $(BIB) .latexmkrc
+pdf $(PDF): $(LTX) $(EXTENSIONS) $(CLASS) $(SUPPORT) $(CHAPTERS) $(AUROCKS) $(COMPILER_APPENDICES) $(LIBDSL_APPENDIX) $(BIB) .latexmkrc
 	$(LATEXMK) $(ENGINE) $(LTX)
 
 xelatex:

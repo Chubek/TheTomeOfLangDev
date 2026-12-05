@@ -1,0 +1,327 @@
+%% chapter-606.ltx -- Building Value-Type ASTs (app:libdsl-ast)
+%% User guide: how to USE the dsl::AST faculty of LibDSL.
+
+\section{What the AST Faculty Is For}
+
+Many DSLs eventually produce a tree. An arithmetic expression, a query plan,
+a configuration document, a tiny intermediate representation, or the parse
+tree of a small language are all naturally represented as nodes with a label
+and a list of children. The \verb|AST| faculty gives you a compact,
+dependency-free way to build such trees as ordinary C++ values, print them,
+copy them, and walk them. It is the data structure that the rewrite faculty of
+\Cref{app:libdsl-rewrite} consumes and that the expression-template faculty of
+\Cref{app:libdsl-expr} deliberately resembles.
+
+Everything public lives in namespace \verb|dsl|. The two central handles are
+the free-function factories \verb|dsl::leaf<"tag">(...)| and
+\verb|dsl::node<"op">(...)|, and the value type they return,
+\verb|dsl::ASTNode|. The faculty tag \verb|dsl::AST| is optional: it only
+adds two convenience member wrappers, \verb|make_leaf| and \verb|make_node|,
+to a class that derives from \verb|dsl::DSL|. You can build, print, and
+traverse trees without deriving any class at all, which is what most of the
+examples below do. Attaching the feature is described in
+\Cref{app:libdsl-mixins}; the header-only include model is described in
+\Cref{app:libdsl-intro}. In a real project you would include your thin
+\verb|mydsl.hpp| wrapper; the examples here include \verb|"LibDSL.hpp"|
+directly so that each block is self-contained.
+
+A tree built this way is a \emph{value}. It owns its tag string, its leaf
+value, and its children. There are no node handles, no object pool, no
+registry, and no shared identity: copying a \verb|dsl::ASTNode| produces an
+independent deep copy. That is the single most important fact to keep in mind
+when you decide how to pass trees around.
+
+\begin{figure}[htbp]
+\centering
+\begin{tikzpicture}[tome diagram]
+  \node[tome box dark] (add) at (0,0)          {\texttt{(add)}};
+  \node[tome box]      (n1)  at (-2.2,-1.3)    {\texttt{(num 1)}};
+  \node[tome box]      (mul) at ( 2.2,-1.3)    {\texttt{(mul)}};
+  \node[tome box]      (n2)  at ( 0.9,-2.6)    {\texttt{(num 2)}};
+  \node[tome box]      (n3)  at ( 3.5,-2.6)    {\texttt{(num 3)}};
+  \draw[tome arrow] (add) -- (n1);
+  \draw[tome arrow] (add) -- (mul);
+  \draw[tome arrow] (mul) -- (n2);
+  \draw[tome arrow] (mul) -- (n3);
+\end{tikzpicture}
+\caption{A value-type tree for \texttt{add(num(1), mul(num(2), num(3)))}.
+Each box is an owned \texttt{dsl::ASTNode}; arrows are parent-to-child
+ownership, not references.}
+\end{figure}
+
+\section{The Public Handles}
+
+The complete user-facing surface is small. The table below lists it: the
+factory functions build nodes, and the \verb|dsl::ASTNode| methods inspect
+them.
+
+\begin{center}
+\begin{tabular}{lll}
+\hline
+Handle & Kind & Purpose \\
+\hline
+\texttt{dsl::leaf<Tag>(v)}     & factory & Make a leaf; \texttt{v} formatted to a string \\
+\texttt{dsl::node<Tag>(c...)}  & factory & Make an inner node from child nodes \\
+\texttt{dsl::ASTNode}          & type    & The owning value-type node \\
+\texttt{make\_leaf / make\_node} & members & Added only by the \texttt{dsl::AST} feature \\
+\texttt{.dump()}               & method  & Render the subtree as an S-expression string \\
+\texttt{.tag()}                & method  & The node label as \texttt{std::string\_view} \\
+\texttt{.value()}              & method  & The leaf text as \texttt{const std::string\&} \\
+\texttt{.is\_leaf()}           & method  & True when the node has no children \\
+\texttt{.children()}           & method  & The \texttt{std::vector<ASTNode>} of children \\
+\texttt{.child(i)}             & method  & The \texttt{i}-th child (bounds-checked) \\
+\texttt{.size()}               & method  & Number of children \\
+\texttt{operator==}            & operator & Structural equality of two trees \\
+\hline
+\end{tabular}
+\end{center}
+
+The \texttt{Tag} template argument is a compile-time string (a
+\verb|dsl::FixedString| NTTP). You write it literally as \verb|"..."| inside the
+angle brackets, for example \verb|dsl::leaf<"num">(42)|. Tags are not scoped
+or validated: \verb|"num"|, \verb|"add"|, \verb|"select"|, and \verb|"from"|
+are just labels you choose. This is why matching by tag is the idiomatic way
+to drive behavior, as we will see when rewriting in
+\Cref{app:libdsl-rewrite}.
+
+\section{Worked Example: Build and Print an Expression Tree}
+
+Our first complete program builds a small arithmetic tree, prints it, and
+checks that it round-trips through the printer. Note that no computation of
+the arithmetic happens here; this faculty builds and represents trees, it does
+not evaluate them. Evaluation is shown in the next example.
+
+\begin{verbatim}
+#include "LibDSL.hpp"
+#include <iostream>
+#include <cassert>
+
+int main() {
+    // Leaves hold data; inner nodes hold children. Tags are NTTP strings.
+    auto one = dsl::leaf<"num">(1);
+    auto two = dsl::leaf<"num">(2);
+    auto add = dsl::node<"add">(one, two);
+
+    // dump() returns a fresh std::string in S-expression form.
+    std::cout << add.dump() << "\n";       // (add (num 1) (num 2))
+    assert(add.dump() == "(add (num 1) (num 2))");
+
+    // A deeper tree: add(1, mul(2, 3)).
+    auto expr = dsl::node<"add">(
+        dsl::leaf<"num">(1),
+        dsl::node<"mul">(dsl::leaf<"num">(2), dsl::leaf<"num">(3))
+    );
+    std::cout << expr.dump() << "\n";
+    // (add (num 1) (mul (num 2) (num 3)))
+}
+\end{verbatim}
+
+Two details are worth calling out. First, a leaf's value is whatever
+\verb|std::ostringstream| produces for the argument; passing \verb|1| stores
+the text \verb|"1"|. String literals and \verb|std::string_view| values have
+dedicated overloads that store the text directly. Second,
+\verb|dsl::node<...>| requires each child to be convertible to
+\verb|dsl::ASTNode|; you cannot pass a raw \verb|int| as a child, so wrap it
+with \verb|dsl::leaf| first. That is the entire construction API.
+
+\subsection{What dump() Produces}
+
+The printer is deliberately minimal. A leaf prints as \verb|(tag value)| and
+an inner node prints as \verb|(tag child1 child2 ...)|, with a single space
+between elements. There is no quoting, no escaping, and no pretty-printing.
+Table below summarizes the shapes.
+
+\begin{center}
+\begin{tabular}{ll}
+\hline
+Node & \texttt{dump()} output \\
+\hline
+\texttt{leaf<"num">(1)}                       & \texttt{(num 1)} \\
+\texttt{leaf<"col">("name")}                  & \texttt{(col name)} \\
+\texttt{leaf<"empty">("")}                    & \texttt{(empty)} \\
+\texttt{node<"add">(leaf<"num">(1), ...)}      & \texttt{(add (num 1) (num 2))} \\
+default-constructed \texttt{ASTNode}          & \texttt{()} \\
+\hline
+\end{tabular}
+\end{center}
+
+When a leaf's stored value is empty, the trailing space and value are omitted
+entirely, so \verb|(empty)| is printed rather than \verb|(empty )|. A
+default-constructed \verb|dsl::ASTNode| is a leaf whose tag is empty, which
+prints as \verb|()|. The output format is intentionally compatible with the
+S-expression conventions used elsewhere in the book; however, this faculty
+does not \emph{parse} S-expressions. For parsing, equivalence classes, and
+e-graphs over S-expressions, see \Cref{app:libdsl-sexpr}.
+
+\section{Inspecting and Traversing a Tree}
+
+Reading a tree is a matter of four methods: \verb|tag()|,
+\verb|is_leaf()|, \verb|children()| (or \verb|child(i)|), and \verb|value()|.
+A recursive walk is the natural pattern. The next example defines two small
+visitors over the same tree: one counts leaves, the other evaluates the
+arithmetic. Both are ordinary free functions; there is no visitor base class
+involved (compare with the schema-derived dispatch of
+\Cref{app:libdsl-visitors}).
+
+\begin{verbatim}
+#include "LibDSL.hpp"
+#include <string>
+#include <stdexcept>
+#include <iostream>
+
+int count_leaves(const dsl::ASTNode& n) {
+    if (n.is_leaf()) return 1;
+    int total = 0;
+    for (const auto& c : n.children()) total += count_leaves(c);
+    return total;
+}
+
+long eval(const dsl::ASTNode& n) {
+    if (n.tag() == "num") return std::stol(n.value());
+    if (n.tag() == "add")
+        return eval(n.child(0)) + eval(n.child(1));
+    if (n.tag() == "mul")
+        return eval(n.child(0)) * eval(n.child(1));
+    throw std::runtime_error("unknown node tag");
+}
+
+int main() {
+    auto expr = dsl::node<"add">(
+        dsl::leaf<"num">(1),
+        dsl::node<"mul">(dsl::leaf<"num">(2), dsl::leaf<"num">(3))
+    );
+    std::cout << count_leaves(expr) << "\n"; // 3
+    std::cout << eval(expr) << "\n";         // 1 + 2*3 = 7
+}
+\end{verbatim}
+
+Because \verb|children()| returns a \verb|const std::vector<dsl::ASTNode>&|,
+a range-for loop is the simplest way to iterate. \verb|child(i)| uses
+\verb|std::vector::at| internally, so it is bounds-checked; guard with
+\verb|size()| or \verb|is_leaf()| when the shape is not guaranteed. There is
+also a mutable overload of both \verb|children()| and \verb|child(i)|, which
+lets you rewrite a subtree in place; that is exactly what the fixpoint engine
+of \Cref{app:libdsl-rewrite} relies on.
+
+\section{Value Semantics: Copy, Move, and Equality}
+
+\verb|dsl::ASTNode| owns all of its data. A copy is deep: the tag, the leaf
+text, and the entire child vector are duplicated. A move transfers ownership
+cheaply. Structural equality via \verb|operator==| compares tags, the
+leaf/inner distinction, and children recursively. There is no shared state,
+so two nodes are never aliases of one another. The following program
+demonstrates the independence of copies.
+
+\begin{verbatim}
+#include "LibDSL.hpp"
+#include <cassert>
+#include <utility>
+
+int main() {
+    dsl::ASTNode a = dsl::node<"add">(
+        dsl::leaf<"num">(1), dsl::leaf<"num">(2));
+
+    dsl::ASTNode b = a;                    // deep copy
+    assert(a == b);                       // structurally equal
+
+    b.child(0) = dsl::leaf<"num">(99);    // mutate the copy only
+    assert(!(a == b));
+    assert(a.dump() == "(add (num 1) (num 2))");
+    assert(b.dump() == "(add (num 99) (num 2))");
+
+    dsl::ASTNode c = std::move(a);         // cheap ownership transfer
+    assert(c.dump() == "(add (num 1) (num 2))");
+    // 'a' is now a valid but unspecified (moved-from) node; do not read it.
+}
+\end{verbatim}
+
+This value discipline makes trees easy to store in containers, return from
+functions, and pass to the rewriter by value. The cost is that copying a large
+tree is linear in its size. When you hand a tree to
+\verb|rewrite_set::apply| you pass it by value precisely so the engine can
+work on its own copy; see \Cref{app:libdsl-rewrite}. Expression templates
+(\Cref{app:libdsl-expr}) take a complementary approach: they defer building
+the result rather than materializing intermediate trees, which is worth
+remembering if tree-copy cost becomes a concern.
+
+\section{A Third Example: A Query-Shaped Tree}
+
+To show that tags are arbitrary domain labels, here is a small query plan.
+We build it entirely from the free factories; if you prefer member syntax,
+attach \verb|dsl::AST| to a class and call \verb|make_leaf<"col">(...)| and
+\verb|make_node<"select">(...)| instead, which behave identically.
+
+\begin{verbatim}
+#include "LibDSL.hpp"
+#include <iostream>
+
+// Optional: derive a DSL to use the make_leaf/make_node wrappers.
+struct QueryDSL : dsl::DSL<QueryDSL, dsl::AST> {
+    auto column(std::string_view c) { return make_leaf<"col">(c); }
+    auto table (std::string_view t) { return make_leaf<"from">(t); }
+};
+
+int main() {
+    // Free-function form (no DSL object needed).
+    auto plan = dsl::node<"query">(
+        dsl::node<"select">(
+            dsl::leaf<"col">("name"),
+            dsl::leaf<"col">("age")),
+        dsl::leaf<"from">("users"));
+    std::cout << plan.dump() << "\n";
+    // (query (select (col name) (col age)) (from users))
+
+    // Member-wrapper form, equivalent output.
+    QueryDSL q;
+    auto cols = dsl::node<"select">(q.column("name"), q.column("age"));
+    auto plan2 = dsl::node<"query">(cols, q.table("users"));
+    std::cout << (plan == plan2) << "\n"; // 1
+}
+\end{verbatim}
+
+The two trees compare equal because \verb|operator==| is structural, not
+identity-based. This example also illustrates why \verb|dump()| is handy as a
+debugging and golden-test format: the whole tree is one comparable string,
+which is useful in test harnesses and log messages.
+
+\section{Limits and Gotchas}
+
+\begin{itemize}
+  \item \textbf{Leaf values are strings, not typed data.} Whatever you pass
+    to \verb|dsl::leaf| is formatted to text via \verb|std::ostringstream|
+    (or stored directly for string types). The type is not retained. To get a
+    number back, parse \verb|value()| yourself, for example with
+    \verb|std::stol| or \verb|std::stold|, as in the evaluator above.
+
+  \item \textbf{\texttt{child(i)} is bounds-checked and throws.} It uses
+    \verb|std::vector::at|, so an out-of-range index raises
+    \verb|std::out_of_range|. Check \verb|is_leaf()|, \verb|size()|, or the
+    tag before indexing when the shape is uncertain.
+
+  \item \textbf{Tags are plain strings with no schema.} Nothing enforces
+    arity or legal child tags. A \verb|"num"| node can be given children and
+    an \verb|"add"| node can be a leaf; the printer will still produce
+    something. If you need enforced structure, look at the schema-derived
+    visitors in \Cref{app:libdsl-visitors}.
+
+  \item \textbf{\texttt{tag()} returns a view into the node.} The
+    \verb|std::string_view| is valid only while the node is alive and
+    unmodified. Do not stash it beyond the node's lifetime; copy into a
+    \verb|std::string| if you must keep it.
+
+  \item \textbf{Strict ownership, no cycles or sharing.} A node owns its
+    children by value. There are no parent pointers and no way to build a
+    cycle or share a subtree between two parents without copying. This keeps
+    reasoning simple but means large trees are copied in full.
+
+  \item \textbf{\texttt{dump()} allocates.} Each call builds a fresh
+    \verb|std::string| in linear time. It is ideal for logging, assertions,
+    and small golden tests, not as a hot-path serialization format. For
+    byte-oriented codecs see \Cref{app:libdsl-io}.
+
+  \item \textbf{This is a tree, not an S-expression engine.} \verb|dump()|
+    emits S-expression \emph{text}, but there is no reader here and no
+    equivalence-class machinery. Parsing, e-graphs, and equality saturation
+    are covered in \Cref{app:libdsl-sexpr}; general IR trees are discussed in
+    \Cref{ch:multi-level-ir} and DSL design in \Cref{ch:dsl-internal}.
+\end{itemize}

@@ -1,0 +1,307 @@
+\section{From Embedded Runtime to Toolchain}
+
+\Cref{app:libdsl-mull} showed how to embed MuLL as a C++ library. The same
+language also has a command-line toolchain and a native backend, and the
+instruction catalogs that backend uses are a standalone LibDSL faculty
+(\texttt{dsl::isa}). This chapter is a user guide to those three pieces: the
+\texttt{MuLL} CLI, the Mu3AC x86-64 lowering and ABI, and the
+\texttt{dsl::isa} catalogs with instruction selection from an e-graph. The
+instruction-selection step relates to \Cref{ch:instruction-selection}, the
+lowering to \Cref{ch:multi-level-ir}, and the e-graph to
+\Cref{ch:equality-saturation}.
+
+The CLI is a Python 3.9+ driver plus a C++20 LibDSL worker, launched by a Bash
+wrapper \texttt{MuLL}. From a source checkout the first invocation builds the
+worker in \verb|$XDG_CACHE_HOME/firestone/mull|; an explicit CMake build and
+install places \texttt{MuLL}, the worker, and the packages, rules, and AMD64
+catalog under a configured prefix. Native execution currently targets Linux
+x86-64 ELF with the System V AMD64 ABI and needs \texttt{cc} to assemble and a
+C++ linker driver.
+
+\section{The \texttt{MuLL} Command}
+
+With no emission option the interpreter runs the source; the native backend
+compiles a temporary executable and runs it. \texttt{-p} (or
+\texttt{-{}-print-result}) prints the final value; without it only explicit
+program output is written. Process success is zero regardless of a numeric
+MuLL return value. Script arguments follow a separate \texttt{-{}-} and are
+available as the immutable global \texttt{Args} list. A source file named
+\texttt{-} reads stdin; with no file and a terminal, an interactive
+persistent interpreter starts (one program per line, \texttt{:quit} to exit).
+
+\begin{verbatim}
+MuLL -p -e 'return 6*7;'                 # interpret, print 42
+MuLL --check app.mull                     # parse and analyze only
+MuLL --emit=graph app.mull > app.sexpr   # validated/reduced graph
+MuLL --emit=mu3ac -O0 app.mull > app.mu3ac
+MuLL -S -o app.s app.mull                # GNU assembler text
+MuLL -c -o app.o app.mull                # ELF relocatable object
+MuLL --emit=exe -p -o app app.mull       # linked native executable
+MuLL --backend=x86-64 -p app.mull        # native compile and run
+MuLL -p app.mull -- input.txt -option    # Args after the double dash
+\end{verbatim}
+
+\begin{table}[htbp]
+\centering
+\begin{tabular}{ll}
+\hline
+\texttt{-{}-emit=} stage & Artifact \\
+\hline
+\texttt{ast} & Parsed tree as an S-expression. \\
+\texttt{graph} & Validated, optionally reduced program graph. \\
+\texttt{mu3ac} & Versioned, flat, per-function three-address code. \\
+\texttt{asm} & GNU/ELF assembler text (\texttt{-S}). \\
+\texttt{obj} & ELF relocatable object (\texttt{-c}). \\
+\texttt{exe} & Linked native executable with the C++ runtime. \\
+\hline
+\end{tabular}
+\caption{The six \texttt{-{}-emit} stages. \texttt{-{}-stop-after} accepts the
+equivalent names \texttt{parse}, \texttt{graph}, \texttt{mu3ac},
+\texttt{assembly}, \texttt{object}, and \texttt{link}.}
+\end{table}
+
+\texttt{-{}-check} parses and analyzes without evaluating, importing packages,
+or emitting output; it is not a proof that late-bound names, dynamic types, or
+imports will succeed. \texttt{-O0} disables graph reduction (validation and
+instruction selection still run), while \texttt{-O1} enables bounded reduction
+and is the default. \texttt{-{}-run} runs an explicitly emitted executable.
+Text artifacts default to stdout, objects to \texttt{a.o}, and executables to
+\texttt{a.out}; binary artifacts cannot go to stdout. Mu3AC output is an
+inspection format, not a source-input mode.
+
+\subsection{Packages and Third-Party Libraries}
+
+\texttt{-I DIR} (or \texttt{-{}-package-path}) prepends a MuLL package
+discovery root, repeatable; explicit roots precede \verb|MULL_PATH| entries and
+the installed stdlib root. \texttt{-{}-no-default-paths} omits environment and
+installation roots, and \texttt{-{}-no-stdlib} omits native base-package
+registration (but not the core \texttt{G} services). \texttt{-{}-load NAME}
+preloads a package at execution time; compile-only stages never evaluate
+preloads. Native artifacts snapshot these roots and preloads into their
+configuration, so package files must remain accessible at those paths;
+imported packages currently run in the existing interpreter and loader.
+
+Native linker options are a different mechanism from package discovery.
+\texttt{-L DIR}, \texttt{-l NAME}, and \texttt{-{}-link-object FILE} feed the
+native linker, not MuLL discovery. To expose a linked symbol to MuLL you must
+declare its narrow C ABI explicitly with
+\texttt{-{}-extern=NAME=SYMBOL:ARITY}. Foreign functions return \texttt{double}
+and take exactly 0 to 8 \texttt{double} parameters; the binding checks MuLL
+arity, numeric inputs, and finite output, but cannot infer C signatures.
+C++ definitions need \texttt{extern "C"}, wrong signatures are unsafe, and
+there is no support for arbitrary structs, varargs, pointers, or exceptions
+across the ABI. \texttt{-{}-rpath} and \texttt{-{}-link-arg} configure linking;
+commands are invoked as argument vectors, never shell command strings.
+
+\section{Mu3AC and the x86-64 Native Backend}
+
+Mu3AC lowers the validated, optionally reduced MuLL graph into per-function,
+non-SSA register code. The C++ classes are in \texttt{mull::mu3ac} (include
+\texttt{mull/mu3ac/Mu3AC.hpp}). \texttt{mull::mu3ac::Lowering::compile(graph)}
+turns a graph into a \texttt{Program}; \texttt{Program::dump()} emits an
+S-expression of the shape \verb|(mu3ac 1 (function 0 2 (params) ...))|.
+\texttt{mull::mu3ac::X86\_64::emit(program, catalog, rules)} produces GNU
+assembler text.
+
+\begin{verbatim}
+#include "LibDSL.hpp"
+#include "mull/mu3ac/Mu3AC.hpp"
+
+mull::Runtime runtime;
+auto graph = runtime.compile("return 6*7;", "answer.mull");
+auto program = mull::mu3ac::Lowering{}.compile(graph);
+auto catalog = dsl::isa::load("amd64", "instr");
+auto rules = mull::mu3ac::selectionRules(
+    runtime.readSource("rwbank/mull-native.sexpr"));
+auto assembly = mull::mu3ac::X86_64{}.emit(program, catalog, rules);
+\end{verbatim}
+
+\texttt{Runtime.parse} returns the original tree and \texttt{Runtime.compile}
+validates and reduces it; both return S-expressions without evaluating user
+code or importing packages. A \texttt{Program} holds \texttt{Function}s with
+parameter names, a virtual-register count, and an ordered instruction
+sequence, each instruction carrying a source line and byte column. Values are
+opaque 64-bit runtime handles; registers start nil and may be assigned at
+branch joins.
+
+\begin{table}[htbp]
+\centering
+\begin{tabular}{ll}
+\hline
+Family & Operations \\
+\hline
+Values & \texttt{nil}, \texttt{number}, \texttt{string}, \texttt{literal}, \texttt{move} \\
+Bindings & \texttt{load}, \texttt{bind}, \texttt{check-store}, \texttt{store}, \texttt{alias} \\
+Computation & \texttt{unary}, \texttt{binary}, \texttt{member}, \texttt{index} \\
+Scope & \texttt{enter}, \texttt{leave} \\
+Control & \texttt{label}, \texttt{jump}, \texttt{branch-false}, \texttt{return} \\
+Calls/data & \texttt{param}, \texttt{call}, \texttt{list}, \texttt{record}, \texttt{closure} \\
+Budget & \texttt{tick}, emitted for evaluated source nodes \\
+\hline
+\end{tabular}
+\caption{Mu3AC instruction families. \texttt{check-store} precedes an
+assignment RHS so an invalid or immutable target fails before RHS effects;
+\texttt{and}/\texttt{or} lower to branches and moves.}
+\end{table}
+
+The backend maps binary64 add, subtract, multiply, and division to
+\texttt{dsl::isa::selectInstructions} with the AMD64 catalog; patterns from
+\texttt{LibDSL/rwbank/mull-native.sexpr} map each numeric operation to a
+catalog tile, and the emitter renders the selected operand roles and suffix
+from the catalog syntax. Branches, calls, and other dynamic operations use the
+native runtime ABI. The emitter produces Linux ELF/System V AMD64 assembler with
+stack alignment, CFI unwind descriptions so C++ errors can traverse generated
+frames, length-bearing byte views for strings, and a non-executable stack.
+
+Generated objects export \texttt{mu3ac\_entry} and \texttt{mu3ac\_config}
+(a versioned 136-byte native configuration record) and a private
+\texttt{mu3ac\_*} helper ABI implemented by the Mu3AC runtime. Do not mix the
+private native ABI across releases or treat native artifacts as portable
+bytecode. Each object is an entry module, not a general multi-module linking
+format. Imported source packages still run in the interpreter, and backend
+accounting hooks share the source-step, script-call, and environment budgets
+across that boundary. The native handle arena (\texttt{maxValues}, default
+2000000) can be reached before the source-step budget in large loops.
+
+\section{The \texttt{dsl::isa} Catalogs}
+
+\texttt{dsl::isa} loads machine descriptions from \texttt{.isa} files and
+answers instruction-selection questions independently of the MuLL toolchain.
+Four catalogs ship in \texttt{LibDSL/instr/}: \texttt{amd64.isa},
+\texttt{arm64.isa}, \texttt{rv64.isa}, and \texttt{wasm.isa}. Load one with
+\texttt{dsl::isa::load(arch, directory)}; an optional directory argument (or
+the \texttt{LIBDSL\_ISA\_DIR} environment variable) overrides the default
+search, and \texttt{dsl::isa::loadFile(path)} reads an exact filename. Ship
+the catalog files with your program; the argument takes priority over the
+environment variable.
+
+\begin{verbatim}
+#include "LibDSL.hpp"
+
+auto db = dsl::isa::load("amd64");           // or load("arm64"/"rv64"/"wasm")
+auto& add = db.operations[
+    dsl::isa::selectOperation(db, "add", "l")];  // value class "l"
+
+// db.arch, db.profile, db.registers, db.flags, db.operations,
+// db.machines, db.byOperation, and db.byMnemonic are available.
+\end{verbatim}
+
+\texttt{dsl::isa::load} returns a \texttt{Catalog} holding the architecture
+name, a profile string map, named registers and flags, an ordered
+\texttt{operations} array, machine records as \texttt{dsl::isa::Json}, and
+indices \texttt{byOperation} and \texttt{byMnemonic}. Each \texttt{Operation}
+has a \texttt{syntax} template with placeholders such as \texttt{\{rs1\}},
+\texttt{\{rs2\}}, \texttt{\{rd\}}, \texttt{\{scratch\}}, \texttt{\{suffix\}},
+and typed views like \texttt{\{rs1:mem\}} or \texttt{\{rd:i8\}}. Integer views
+(\texttt{i8} to \texttt{i64}) and floating views (\texttt{f32}, \texttt{f64})
+specify how to print an operand, not conversions. Value classes are
+\texttt{w}, \texttt{l}, \texttt{s}, and \texttt{d}; AMD64 suffixes for these
+are \texttt{l}, \texttt{q}, \texttt{ss}, and \texttt{sd}.
+
+\begin{table}[htbp]
+\centering
+\begin{tabular}{lll}
+\hline
+Catalog & Target & Notes \\
+\hline
+\texttt{amd64.isa} & Linux x86-64 & 68 QBE templates; full iced 64-bit machine catalog. \\
+\texttt{arm64.isa} & AArch64 A64 & 79 QBE templates; register views instead of suffixes. \\
+\texttt{rv64.isa} & RISC-V RV64 & 80 QBE templates; bit-match primary and pseudo-op entries. \\
+\texttt{wasm.isa} & wasm32 stack machine & 36 selected forms; no register bank or QBE templates. \\
+\hline
+\end{tabular}
+\caption{The four shipped \texttt{.isa} catalogs. Machine records are
+independent of the QBE operation templates and retain upstream aliases and
+overlaps; consult the architecture manuals for legality and semantics.}
+\end{table}
+
+\texttt{dsl::isa::selectOperation(db, name, cls)} returns the index of the
+first operation whose selector matches the class (\texttt{Kw}, \texttt{Kl},
+\texttt{Ks}, \texttt{Kd}, \texttt{Ki}, or the \texttt{Ka} fallback). It
+implements table priority only: backend-specific lowering and the operation's
+\texttt{setup} (for example \texttt{commutative} or \texttt{ordered}
+two-address copies) remain the caller's responsibility before printing the
+syntax parts.
+
+\section{Instruction Selection from an E-Graph}
+
+\texttt{dsl::isa::selectInstructions} covers a rebuilt e-graph with
+homogeneous register tiles. Saturate your \texttt{dsl::EGraph} with
+equivalences and limits first and check the stop reason; selection rebuilds
+congruence and considers all matching alternatives currently in the graph,
+including nested patterns. Inputs are already-available virtual registers, and
+every rule names an operation resolved by \texttt{selectOperation}.
+
+\begin{verbatim}
+using namespace dsl::isa;
+auto db = load("rv64");
+dsl::EGraph g;
+auto x = g.add("x"), r = g.add("(double x)");
+g.saturate({dsl::sexpr_rule("(= (double ?x) (add ?x ?x))")});
+auto plan = selectInstructions(db, g, r, "l", {x},
+    {{"(add ?a ?b)", "add", {"?a", "?b"}, 1}});
+
+// plan.root, plan.cost, and plan.instructions are available.
+// Index db.operations with instruction.operation for syntax and setup.
+\end{verbatim}
+
+Each \texttt{dsl::isa::SelectionRule} carries a \texttt{pattern}, an
+\texttt{operation} name, \texttt{arguments} that bind every pattern variable
+in catalog operand order excluding \texttt{rd}, and a positive \texttt{cost}.
+Rules must be pure and semantically valid; all operands must admit the class's
+register bank (\texttt{GPR} for \texttt{w}/\texttt{l}, \texttt{FPR} for
+\texttt{s}/\texttt{d}), and invalid rules or uncovered roots throw. The
+resulting \texttt{dsl::isa::Selection} holds the canonical root e-class, the
+total \texttt{cost}, and dependency-ordered \texttt{Instruction}s, each with a
+\texttt{result}, an \texttt{operation} index, and \texttt{sources}. Relaxation
+minimizes additive tree cost over representable covers, charging each source
+occurrence separately; ties keep the first discovered cover, and shared
+classes emit once, so this is not a global DAG-cost optimization.
+
+\begin{figure}[htbp]
+\centering
+\begin{tikzpicture}[tome diagram]
+\node[tome box] (s) at (0,0) {MuLL source};
+\node[tome box] (g) at (0,-1.3) {Validated graph (S-expr)};
+\node[tome box dark] (m) at (0,-2.6) {Mu3AC three-address code};
+\node[tome box] (i) at (3.2,-2.6) {dsl::isa catalog};
+\node[tome box accent] (a) at (0,-3.9) {x86-64 asm / object / exe};
+\draw[tome arrow] (s) -- (g);
+\draw[tome arrow] (g) -- (m);
+\draw[tome arrow] (m) -- (a);
+\draw[tome arrow] (i) -- (m);
+\end{tikzpicture}
+\caption{Compilation lowers source to a validated graph, then to Mu3AC, which
+uses \texttt{dsl::isa::selectInstructions} and the AMD64 catalog to emit native
+code. The same catalogs also serve standalone instruction selection.}
+\end{figure}
+
+\section{Limits and Gotchas}
+
+The CLI exposes the runtime budgets as \texttt{-{}-max-steps},
+\texttt{-{}-max-call-depth}, \texttt{-{}-max-frames},
+\texttt{-{}-max-source-bytes}, and \texttt{-{}-max-values}; all must be
+positive and they are work limits, not wall-clock timeouts or a security
+sandbox. Native compilation additionally bounds functions (4096), registers
+per function (4096), total instructions (262144), and literal arguments,
+parameters, or collection entries (256). Oversized or unsupported Mu3AC input
+is rejected, not executed by a hidden interpreter fallback. Rules, linked
+libraries, compiler executables, and \texttt{-{}-link-arg} are trusted inputs.
+
+The native ABI is private and version-specific: do not mix generated objects
+across releases or assume native artifacts are portable bytecode. Imported
+MuLL packages use the interpreter even in a native executable, and foreign
+\texttt{-{}-extern} functions are a trusted, double-only C ABI. Optimization
+and backend allocation strategies need not consume identical budgets, and
+\texttt{-{}-check} cannot resolve late-bound names, imports, or dynamic types.
+
+For the ISA catalogs, load only trusted files: the readers expect the line
+format generated by the catalog scripts and perform structural checks, not
+instruction-legality validation. \texttt{selectOperation} implements table
+priority only, so apply backend-specific lowering, two-address copies,
+feature checks, and encoding yourself before printing. \texttt{selectInstructions}
+enumerates matches without a practical cap, so bound graph growth and pattern
+complexity upstream; register allocation and two-address resolution remain the
+caller's responsibility. A relative C++ \texttt{\_\_FILE\_\_} depends on the
+runtime working directory, so pass an explicit directory or
+\texttt{LIBDSL\_ISA\_DIR} (see \Cref{app:libdsl-intro}) when deploying catalogs.

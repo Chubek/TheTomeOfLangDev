@@ -1,0 +1,359 @@
+\section{Three Faculties for Interactive Languages}
+
+This chapter covers three subsystems that turn a LibDSL-based language into a
+usable tool: command schemas (\texttt{dsl::cli}), an interactive editor and
+analysis engine (\texttt{dsl::repl}), and a language synthesizer
+(\texttt{dsl::synth}). They are independent but compose naturally. A command
+schema parses directive lines; a REPL session owns the line editor, history,
+completion, and evaluation; and the synthesizer turns a declarative language
+specification into syntax expansion, attribute evaluation, and executable
+semantics. The synthesizer relates directly to the program-synthesis material
+in \Cref{ch:synthesis}.
+
+All three are part of the ``live'' faculties discussed in
+\Cref{app:libdsl-script}: they share source management, diagnostics, and
+styled output from \Cref{app:libdsl-terminal}. Reading an S-expression schema
+reuses the parser from \Cref{app:libdsl-sexpr}; grammar-backed analysis reuses
+the PEG and CFG machinery from \Cref{app:libdsl-parsing} and
+\Cref{app:libdsl-grammars}. As always, a single
+\texttt{\#include "LibDSL.hpp"} is all the setup required.
+
+Each faculty is available two ways: as a namespace of plain types you can use
+directly, and (for some) as a CRTP feature tag on a \texttt{dsl::DSL} (see
+\Cref{app:libdsl-mixins}). The tags \texttt{dsl::OptParser}, \texttt{dsl::REPL},
+and \texttt{dsl::LanguageSynthesizer} mostly expose type aliases and
+constructors; the real work is in the namespaces.
+
+\section{Command Schemas with \texttt{dsl::cli}}
+
+\texttt{dsl::cli::OptParser} parses an \texttt{argv}-style vector against a
+hierarchical command schema. You either build a \texttt{cli::Command} tree in
+C++ or describe it as an S-expression and call \texttt{from\_sexpr} or
+\texttt{from\_text}. Textual schemas describe arguments only: they never grant
+file access, evaluation, or other host capabilities.
+
+\begin{verbatim}
+#include "LibDSL.hpp"
+#include <iostream>
+
+int main() {
+  // A schema described as a single S-expression.
+  const char* schema = R"(
+    (command app (description "build tool")
+      (option verbose (short v) (repeatable true))
+      (option jobs   (short j) (value true) (type integer)
+                     (default "4"))
+      (command run
+        (option target (value true) (choices "debug" "release"))
+        (positional input (required true)))
+      (command clean))";
+
+  auto parser = dsl::cli::OptParser::from_text(schema);
+  std::vector<std::string> argv{"run", "--target=release", "main.mull"};
+  auto r = parser.parse(argv);
+  if (!r) {
+    for (auto& e : r.errors) std::cerr << e << "\n";
+    return 1;
+  }
+  std::cout << "cmd: " << r.command_path.back() << "\n";
+  if (auto t = r.value("target")) std::cout << "target: " << *t << "\n";
+  if (auto n = r.get<std::int64_t>("jobs")) std::cout << "jobs: " << *n << "\n";
+  std::cout << "input: " << r.positionals.at(0) << "\n";
+}
+\end{verbatim}
+
+The root form is \texttt{(command NAME ...)} or, for the top level only,
+\texttt{(program NAME ...)}. A command may contain nested \texttt{(command ...)}
+subcommands, plus \texttt{option}, \texttt{flag}, \texttt{switch},
+\texttt{positional}, \texttt{group}, \texttt{handler}, \texttt{dialect},
+\texttt{description}, \texttt{aliases}, and \texttt{require-subcommand}
+declarations. Options carry properties such as \texttt{short}, \texttt{value},
+\texttt{required}, \texttt{repeatable}, \texttt{default}, \texttt{environment},
+\texttt{aliases}, \texttt{negatable}, \texttt{type}, \texttt{choices},
+\texttt{count}, \texttt{requires}, and \texttt{range}.
+
+\begin{table}[htbp]
+\centering
+\begin{tabular}{ll}
+\hline
+Schema form & Effect \\
+\hline
+\texttt{(option NAME ...)} & A named option; \texttt{value true} makes it take an operand. \\
+\texttt{(flag NAME ...)} & A no-value boolean flag. \\
+\texttt{(switch NAME ...)} & A flag that is negatable (\texttt{-{}-no-NAME}). \\
+\texttt{(positional NAME ...)} & A positional argument with a type and cardinality. \\
+\texttt{(group NAME (members ...) (count ...))} & Mutually constrained option group. \\
+\texttt{(command NAME ...)} & A nested subcommand scope. \\
+\texttt{(type integer)} & Typed conversion (also real, boolean, string). \\
+\hline
+\end{tabular}
+\caption{Common S-expression schema forms accepted by
+\texttt{OptParser::from\_text} and \texttt{from\_sexpr}.}
+\end{table}
+
+A \texttt{cli::Dialect} controls clustering of short options, attached short
+operands, long \texttt{=} operands, options after positionals, and negative
+numbers. The result, \texttt{cli::ParseResult}, exposes \texttt{command\_path},
+\texttt{positionals}, \texttt{options}, typed \texttt{typed\_options} and
+\texttt{typed\_arguments}, \texttt{occurrences}, \texttt{diagnostics}, and
+\texttt{help\_requested}. Convenience accessors \texttt{has(name)},
+\texttt{value(name)}, \texttt{get<T>(name)}, and \texttt{get\_argument<T>(name,
+index)} read parsed values. Ancestor options are inherited, \texttt{-{}-}
+disables option and subcommand lookup, and environment defaults are applied
+through a \texttt{cli::Environment} callback before literal defaults.
+
+Beyond parsing, \texttt{OptParser::complete(argv, partial)} returns completion
+candidates (subcommands, option names, and choice values), and
+\texttt{help(path, mode, columns)} / \texttt{help\_tree(mode)} render usage text.
+The \texttt{mode} argument is a \texttt{terminal::RenderMode}, so help can be
+plain, ANSI-coloured, or styled as described in \Cref{app:libdsl-terminal}.
+This is why \texttt{dsl::repl::Directives} can offer tab completion and help for
+colon-prefixed directives using the same parser.
+
+\section{The REPL and Interactive Analysis}
+
+\texttt{dsl::repl} provides a portable line editor and a session that drives
+it. \texttt{repl::Editor} owns the buffer, cursor, selection, undo/redo, kill
+ring, and bounded history (\texttt{repl::EditorLimits}, default 64 KiB input
+and 128 history entries). \texttt{repl::Session} wraps the editor with
+analysis callbacks, an evaluator, a keymap, and render/prompt providers.
+
+\begin{verbatim}
+#include "LibDSL.hpp"
+#include <iostream>
+
+int main() {
+  // Pure analysis callbacks: continuation, completion, indentation.
+  dsl::repl::AnalysisCallbacks analysis;
+  analysis.continuation = [](std::string_view s) {
+    return s.find(')') == std::string_view::npos
+             ? dsl::live::SyntaxStatus::incomplete
+             : dsl::live::SyntaxStatus::complete;
+  };
+
+  dsl::repl::Evaluator eval = [](std::string_view s) {
+    return dsl::repl::Evaluation{true, std::string("got: ") + std::string(s)};
+  };
+
+  auto session = dsl::repl::Session(analysis, eval);
+  session.set_auto_indent(true);
+  session.editor().insert("(add 1 2)");
+  auto submission = session.submit();
+  std::cout << submission.result.output << "\n";   // "got: (add 1 2)"
+}
+\end{verbatim}
+
+The three \texttt{AnalysisCallbacks} are \texttt{continuation} (is the source
+complete, incomplete, or invalid), \texttt{complete} (return
+\texttt{Completion} candidates at a cursor), and \texttt{indentation}. The
+\texttt{Evaluator} maps a submitted source string to an \texttt{Evaluation}
+record with \texttt{success} and \texttt{output}. \texttt{Session::submit()}
+returns a \texttt{Submission}; helpers include \texttt{syntax\_status()},
+\texttt{completions()}, \texttt{apply\_completion()}, \texttt{cancel()},
+\texttt{set\_evaluator()}, \texttt{set\_cancellable\_evaluator()},
+\texttt{set\_prompt()}, \texttt{set\_renderer()}, and \texttt{set\_key\_style()}
+(emacs or vi). A \texttt{repl::Keymap} binds chords of \texttt{KeyStroke}s to
+\texttt{Command}s such as insert, submit, history navigation, completion, undo,
+and vi motions.
+
+For richer, cursor-aware analysis use \texttt{repl::Analysis}, constructed from
+an \texttt{AnalysisConfig} (itself built with \texttt{from\_sexpr} or
+\texttt{parse}). Its \texttt{inspect(source, cursor)} returns an
+\texttt{AnalysisResult} with syntax status, highlight spans, matched
+delimiters, diagnostics, and indentation; \texttt{complete(source, cursor)}
+returns a \texttt{CompletionResult}. You attach providers with
+\texttt{set\_highlight\_provider}, \texttt{set\_syntax\_provider},
+\texttt{set\_grammar\_provider}, \texttt{set\_indent\_provider}, and
+\texttt{add\_completion\_provider}. \texttt{set\_peg} and \texttt{set\_cfg}
+connect the PEG and CFG analyzers from \Cref{app:libdsl-parsing} and
+\Cref{app:libdsl-grammars} so highlighting and completion reflect a real
+grammar; \texttt{style\_channel}, \texttt{style\_pattern}, and
+\texttt{style\_annotation} map token classes to \texttt{HighlightKind}s. All
+providers are cancellable through \texttt{std::stop\_token}, and a
+\texttt{repl::AnalysisRevision} cancels superseded snapshots.
+
+\texttt{repl::Directives} turns colon-prefixed lines (for example
+\texttt{:load file.mull}) into parsed commands. Build it with
+\texttt{Directives::from\_sexpr} / \texttt{from\_text} (which internally use
+\texttt{OptParser}), bind handlers with \texttt{bind(path, handler)}, and route
+evaluation with \texttt{Directives::route} or analysis with
+\texttt{Directives::analysis}. Crucially, \texttt{bind\_script(path, runner)}
+attaches an executable \texttt{scripts::Runner} to a validated directive path;
+this is the bridge to the POSIX scripting in \Cref{app:libdsl-script}. A
+directive never acquires a capability by being written in a schema: executable
+handlers are installed explicitly by the host.
+
+The \texttt{dsl::REPL} mixin tag is a thin wrapper: \texttt{repl\_session(analysis,
+evaluator, limits)} simply returns a \texttt{repl::Session} and exposes
+\texttt{ReplEditor} / \texttt{ReplSession} aliases.
+
+\section{The Language Synthesizer}
+
+The \texttt{dsl::synth} subsystem builds a language from a declarative
+\texttt{Specification}. A specification records named \texttt{Form}s (head
+symbols with an arity interval), structural \texttt{Macro}s, an optional
+\texttt{CFG} grammar, and \texttt{Declaration}s of six kinds: \texttt{state},
+\texttt{expression}, \texttt{statement}, \texttt{attribute}, \texttt{metaproc},
+and \texttt{diagnostic}. This is the specification-and-attribute view of
+synthesis discussed in \Cref{ch:synthesis}: syntax is data, and semantics are
+host-supplied callbacks that the data can only select.
+
+Build a specification in C++ with \texttt{synth::SpecBuilder} (\texttt{form},
+\texttt{expression}, \texttt{declare}, \texttt{macro}, \texttt{grammar}, then
+\texttt{build()}), or read one from text. A textual specification has the shape
+\texttt{(language NAME (form NAME ARITY ...) (macro PATTERN REPLACEMENT)
+(grammar ...) (state ...) (expression NAME BODY) (attribute ...))}. The
+\texttt{dsl::LanguageSynthesizer} mixin tag offers \texttt{synthesize(spec)}
+overloads taking a \texttt{Specification}, an \texttt{SExpr}, or a string; each
+returns a \texttt{synth::MetaLanguage}.
+
+\begin{table}[htbp]
+\centering
+\begin{tabular}{ll}
+\hline
+Type & Role \\
+\hline
+\texttt{synth::Specification} & Immutable snapshot of forms, macros, grammar, declarations. \\
+\texttt{synth::SpecBuilder} & C++ builder; \texttt{from\_text}/\texttt{from\_sexpr} read schemas. \\
+\texttt{synth::MetaLanguage} & Macro expansion: \texttt{expand}, \texttt{validate\_form}. \\
+\texttt{synth::AttributeEngine} & Declarative inherited/synthesized/contextual attributes. \\
+\texttt{synth::Executable} & Compiles forms into host-registered C++ operations. \\
+\texttt{synth::LinkedSpecification} & Links bodies and a closed attribute graph from one spec. \\
+\texttt{dsl::LanguageSynthesizer} & CRTP tag exposing \texttt{synthesize(spec)}. \\
+\hline
+\end{tabular}
+\caption{The main \texttt{dsl::synth} types. Specifications describe syntax;
+\texttt{MetaLanguage} expands it; attributes and executables supply bounded,
+host-registered semantics; \texttt{LinkedSpecification} ties them together.}
+\end{table}
+
+\begin{verbatim}
+#include "LibDSL.hpp"
+#include <iostream>
+
+int main() {
+  // A tiny language: one binary form and a macro that desugars "square".
+  const char* spec = R"(
+    (language Arith
+      (form add 2)
+      (macro (square ?x) (mul ?x ?x))
+      (form mul 2))";
+  auto lang = dsl::synth::MetaLanguage(
+      dsl::synth::Specification::from_text(spec));
+
+  auto program = lang.expand(std::string_view("(square 5)"));
+  lang.validate_form(program);          // checks the expanded head/arity
+  std::cout << program.dump() << "\n";  // (mul 5 5)
+}
+\end{verbatim}
+
+\texttt{MetaLanguage::expand} applies object-phase macros outermost-first and
+reconsiders a rewritten head; \texttt{expand\_report} also returns an
+\texttt{ExpansionResult} with a provenance log. \texttt{validate\_form} checks a
+single form's head and arity. \texttt{ExpansionLimits} bounds depth (128),
+rewrites (1024), and work (1 MiB), and a specification is capped at 256 KiB of
+source and tree depth 128. Macro phases are \texttt{object} and
+\texttt{specification}; \texttt{quote} is opaque to expansion.
+
+\subsection{Attributes}
+
+\texttt{synth::AttributeEngine<State, Value>} evaluates declarative attributes
+over a host \texttt{State}. Declare attributes with
+\texttt{declare(key, dependencies, rule, source, fixed, role)} or from an
+S-expression \texttt{(attribute NODE NAME (depends (NODE NAME) ...))}; a
+\texttt{contextual} or \texttt{circular} variant needs a \texttt{FixedPoint}
+policy with pure \texttt{join} and \texttt{equivalent} callbacks. Roles are
+\texttt{inherited}, \texttt{synthesized}, and \texttt{contextual}. Then call
+\texttt{evaluate(state, requested, limits)} (plural, returning a
+\texttt{Results} map) or \texttt{evaluate(state, key, limits)} (single value).
+A \texttt{Session} caches results for one state. \texttt{AttributeLimits} bounds
+the work, and \texttt{validate\_dependencies()} rejects missing, circular, or
+non-convergent graphs with a \texttt{SynthesisFailure} carrying a
+\texttt{SynthesisError} code, source span, and trace.
+
+\subsection{Executable Semantics}
+
+\texttt{synth::Executable<State, Value>} compiles source forms into host-defined
+operations. You register trusted C++ factories with \texttt{on\_atom},
+\texttt{on\_application}, \texttt{on\_expression(name, form)}, and
+\texttt{on\_statement(name, form)}; source can then only use the language these
+expose. \texttt{compile\_expression(source)} and
+\texttt{compile\_statement(source)} return \texttt{Expression} and
+\texttt{Statement} objects whose \texttt{run(state, limits)} evaluates or
+executes them against a \texttt{State}. \texttt{Limits} bounds source bytes (64
+KiB), syntax nodes (8192), syntax depth (128), steps (100000), and execution
+depth (128). \texttt{compile\_expanded\_expression(frontend, ...)} validates
+both the original and the macro-expanded tree, which pairs naturally with
+\texttt{MetaLanguage}.
+
+\texttt{synth::LinkedSpecification<State, Value, AttributeValue>} ties the three
+ideas together: it links named expression/statement bodies and a closed
+attribute graph from one immutable \texttt{Specification}, resolving attribute
+callbacks only from a host \texttt{TrustedCallbacks} registry (never by
+evaluating them). \texttt{expression(name)} and \texttt{statement(name)} return
+compiled bodies; \texttt{attributes()} exposes the engine. Related contract
+types (\texttt{ExecutionContract}, \texttt{ExecutionContract::run},
+\texttt{run\_transactional}) wrap statement execution with preconditions,
+postconditions, invariants, and rollback. A \texttt{PureExecutable} alias uses
+a read-only state to prevent mutation through the frame.
+
+\subsection{A Second Worked Example}
+
+The following sketch registers executable forms, compiles a program, and runs
+it against a small numeric state. It shows the intended division of labour:
+the specification describes syntax; trusted C++ defines what the syntax means.
+
+\begin{verbatim}
+using Ex = dsl::synth::Executable<std::int64_t, double>;
+Ex lang;
+lang.on_atom([](Ex::Builder&, const dsl::SExpr& a) {
+      return Ex::Builder::expression(
+          [v = std::stod(a.text)](Ex::Frame&) { return v; });
+    })
+   .on_expression("add", [](Ex::Builder& b, const dsl::SExpr& f) {
+      auto lhs = b.expression(f.items[1]);
+      auto rhs = b.expression(f.items[2]);
+      return Ex::Builder::expression(
+          [lhs, rhs](Ex::Frame& fr) {
+            return fr.evaluate(lhs) + fr.evaluate(rhs);
+          });
+    });
+auto expr = lang.compile_expression("(add 1.5 2.5)");
+std::int64_t state = 0;
+double result = expr.run(state);   // 4.0
+\end{verbatim}
+
+A \texttt{Builder} factory captures owned child expressions and evaluates them
+against the \texttt{Frame} it receives at run time via
+\texttt{Frame::evaluate}; \texttt{Expression::run(state, limits)} is the
+top-level entry point that creates that frame. Arity constraints declared as
+\texttt{Form}s are installed by \texttt{LinkedSpecification}, which forwards
+them to the \texttt{Executable} and checks each form before its factory runs.
+The point is that source cannot invent operations: only registered names
+compile, and the host, not the source, defines what each form means.
+
+\section{Limits and Gotchas}
+
+Schemas and specifications are parsed by the bounded S-expression reader, with
+limits on bytes, nodes, and depth; a malformed or oversized form throws
+\texttt{std::invalid\_argument} rather than being trusted. \texttt{OptParser}
+validates the command tree at construction: duplicate names, inverted arity
+intervals, and invalid dialects are rejected. Completion and help are pure:
+they never invoke an evaluator, and incomplete or invalid input is not
+evaluated by the REPL. Analysis providers must be pure too, since they may be
+cancelled and re-run; \texttt{AnalysisConfig} bounds source bytes, tokens,
+candidates, and nesting.
+
+The synthesizer is deliberately capability-safe. A textual specification can
+describe syntax, macros, a grammar, and attribute dependencies, but it cannot
+install an evaluator, open a file, or spawn a process. All executable and
+attribute power comes from host-registered C++ callbacks: \texttt{on\_*},
+\texttt{declare}, \texttt{TrustedCallbacks}, and \texttt{bind\_script}.
+\texttt{SynthesisFailure} reports bad or circular declarations with a trace;
+\texttt{LinkedSpecification} rejects a missing attribute binding. Keep budgets
+in mind: expansion rewrites, attribute steps, executable steps, and syntax
+depth are all bounded, and these are work limits, not wall-clock timeouts.
+Finally, remember that \texttt{Directives::bind\_script} and other executable
+attachments are explicit native capabilities; a schema found in a directive,
+an S-expression, a PATH lookup, or a protocol response can never manufacture
+one on its own (see \Cref{app:libdsl-script}).

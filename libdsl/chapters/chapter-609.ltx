@@ -1,0 +1,250 @@
+%% chapter-609.ltx -- Custom Literals and UDLs (app:libdsl-literals)
+%% User guide: how to USE the dsl::CustomLiterals faculty of LibDSL.
+
+\section{What the CustomLiterals Faculty Is For}
+
+Numbers in a DSL rarely mean just ``a number''. A distance, a duration, a
+frequency, or a byte count carries a unit, and writing \verb|3.5_km| is far
+clearer than writing \verb|3500.0| with a comment. The
+\verb|CustomLiterals| faculty gives you two complementary ways to attach
+meaning to numeric suffixes, and it is important to understand that they solve
+two different problems:
+
+\begin{itemize}
+  \item \textbf{Compile-time resolution}: native C++ user-defined literals
+    via \verb|operator""| in an inline namespace, for literal values written
+    directly in source code. The compiler resolves these; there is no runtime
+    cost and the result can be \verb|constexpr|.
+
+  \item \textbf{Runtime resolution}: a \verb|dsl::literal_set| table scanned
+    by \verb|parse_literal| (or \verb|.parse|), for values that arrive as
+    strings at runtime from a config file, command line, network message, or
+    REPL.
+\end{itemize}
+
+The library supports both. The runtime path is the part provided by the
+\verb|dsl::CustomLiterals| feature tag and its free-function helpers; the
+compile-time path uses ordinary C++20 UDL syntax that you declare yourself in
+your wrapper header. The header-only include model and the wrapper-header
+pattern are described in \Cref{app:libdsl-intro} and
+\Cref{app:libdsl-mixins}, so the examples below include \verb|"LibDSL.hpp"|
+directly for compactness.
+
+\section{The Runtime Path: lit, literal\_set, and parse}
+
+The runtime API is a small table of suffix handlers.
+
+\begin{center}
+\begin{tabular}{lll}
+\hline
+Handle & Kind & Purpose \\
+\hline
+\texttt{dsl::lit<Suffix>(f)}        & factory & Register one suffix and its handler \\
+\texttt{dsl::LiteralEntry}           & type    & Holds \texttt{handler} and \texttt{suffix} \\
+\texttt{.suffix}                     & member  & The suffix as \texttt{string\_view} \\
+\texttt{dsl::literal\_set(...)}      & factory & Bundle entries into a \texttt{LiteralSet} \\
+\texttt{dsl::LiteralSet}             & type    & Holds a \texttt{std::tuple} of entries \\
+\texttt{.parse(input)}               & method  & Scan suffixes, return a \texttt{long double} \\
+\texttt{parse\_literal(input)}        & method  & Static wrapper added by the feature tag \\
+\hline
+\end{tabular}
+\end{center}
+
+\verb|dsl::lit<Suffix>| takes a compile-time string suffix (a
+\verb|dsl::FixedString| NTTP, written literally as \verb|"_km"|) and a handler.
+The handler is called as \verb|f(long double)| and its result is stored as a
+\verb|long double|. \verb|dsl::literal_set| gathers the entries into a
+\verb|dsl::LiteralSet|. Calling \verb|.parse("3.5_km")| performs a single
+linear scan: for each entry it checks whether the input ends with that entry's
+suffix, takes the leading numeric prefix, converts it with \verb|std::stold|,
+calls the handler, and returns the result. The first matching entry wins. If
+no suffix matches, it throws \verb|std::runtime_error|.
+
+Because the scan happens at runtime and the return type is fixed as
+\verb|long double|, this path is best for a modest, closed set of suffixes
+whose results are all scalar numbers in one canonical unit.
+
+\section{Worked Example: A Units DSL with parse\_literal}
+
+We define a DSL with a static \verb|literals| table and the
+\verb|dsl::CustomLiterals| feature, which adds a convenient static
+\verb|parse_literal| method. All three suffixes normalize to meters.
+
+\begin{verbatim}
+#include "LibDSL.hpp"
+#include <iostream>
+#include <stdexcept>
+
+struct UnitsDSL : dsl::DSL<UnitsDSL, dsl::CustomLiterals> {
+    static constexpr auto literals = dsl::literal_set(
+        dsl::lit<"_km">([](long double v){ return v * 1000.0L; }),
+        dsl::lit<"_m"> ([](long double v){ return v;            }),
+        dsl::lit<"_cm">([](long double v){ return v / 100.0L;   })
+    );
+};
+
+int main() {
+    // Static method supplied by the CustomLiterals mixin.
+    long double d = UnitsDSL::parse_literal("3.5_km");  // 3500.0
+    std::cout << d << "\n";
+
+    // You can also call .parse() on the table directly, without the mixin.
+    std::cout << UnitsDSL::literals.parse("250_cm") << "\n"; // 2.5
+    std::cout << UnitsDSL::literals.parse("7_m")    << "\n"; // 7
+
+    // Unmatched suffixes throw std::runtime_error.
+    try {
+        UnitsDSL::parse_literal("12_miles");
+    } catch (const std::runtime_error& e) {
+        std::cout << "unknown suffix\n";
+    }
+}
+\end{verbatim}
+
+The conversion factors live entirely in the handlers, so the table doubles as
+documentation. The table below records the same information.
+
+\begin{center}
+\begin{tabular}{lll}
+\hline
+Suffix & Handler & Meaning (result in meters) \\
+\hline
+\texttt{\_km}  & \texttt{v * 1000.0L} & kilometres to metres \\
+\texttt{\_m}   & \texttt{v}           & metres (identity) \\
+\texttt{\_cm}  & \texttt{v / 100.0L}  & centimetres to metres \\
+\hline
+\end{tabular}
+\end{center}
+
+\section{The Compile-Time Path: Native UDLs}
+
+For values that appear literally in source, native C++20 user-defined literals
+are faster, stricter, and \verb|constexpr|-friendly. LibDSL does not generate
+these for you; you declare them once in an \verb|inline namespace| in your
+wrapper header. An inline namespace is used so the operators are found without
+qualification yet remain importable with a single \verb|using namespace|.
+
+\begin{verbatim}
+#include "LibDSL.hpp"
+#include <iostream>
+
+// Declared in your wrapper header, in an inline namespace.
+inline namespace unit_literals {
+    constexpr long double operator""_km(long double v) { return v * 1000.0L; }
+    constexpr long double operator""_m (long double v) { return v;            }
+    constexpr long double operator""_cm(long double v) { return v / 100.0L;   }
+}
+
+int main() {
+    using namespace unit_literals;   // bring the suffixes into scope
+
+    long double d = 3.5_km;          // 3500.0, resolved at compile time
+    long double c = 250.0_cm;        // 2.5
+    std::cout << d << " " << c << "\n";
+
+    // Fully usable in constant expressions.
+    static_assert(2.0_km == 2000.0L);
+}
+\end{verbatim}
+
+Two C++ rules are worth restating. A user-defined literal suffix must begin
+with an underscore; suffixes without one are reserved for the standard
+library. And a raw numeric UDL operator that takes \verb|long double| is
+called for floating literals such as \verb|3.5_km|. Unlike the runtime table,
+this operator can return any type you like, which lets you build a strong
+\verb|Distance| type rather than a bare number:
+
+\begin{verbatim}
+struct Distance {
+    long double meters;
+};
+inline namespace unit_literals {
+    constexpr Distance operator""_km(long double v) {
+        return Distance{ v * 1000.0L };
+    }
+}
+// auto trip = 42.0_km;   // a Distance, not a long double
+\end{verbatim}
+
+This strong-typed form is the main reason to prefer native UDLs for
+in-source values: the type system can then prevent adding a distance to a
+duration, which a \verb|long double|-returning table cannot do.
+
+\section{Compile-Time vs Runtime Resolution}
+
+The two mechanisms are not competitors; they cover different inputs. The table
+below is a practical decision guide.
+
+\begin{center}
+\begin{tabular}{lp{8cm}}
+\hline
+Dimension & Compile-time UDL vs runtime \texttt{parse\_literal} \\
+\hline
+Input form & A literal in source code \texttt{3.5\_km} vs a runtime string \texttt{"3.5\_km"} \\
+When resolved & At compile time (compiler) vs at runtime (linear scan) \\
+Return type & Whatever you declare (a strong type is fine) vs always \texttt{long double} \\
+\texttt{constexpr} & Yes vs no \\
+Errors & A compile error for an unknown suffix vs \texttt{std::runtime\_error} \\
+Cost & Zero runtime cost vs \texttt{O(n)} scan over suffixes \\
+Best for & Hand-written DSL constants vs config files, CLI args, network, REPL \\
+\hline
+\end{tabular}
+\end{center}
+
+A typical application uses both: native UDLs in the code that defines defaults
+and thresholds, and \verb|parse_literal| for anything read from outside. For
+structured runtime text rather than a single suffixed number, reach for the
+combinator parsers of \Cref{app:libdsl-parsing} or the command schemas of
+\Cref{app:libdsl-cli} instead; a literal suffix is deliberately narrow.
+
+The compile-time string NTTP used by \verb|dsl::lit<"_km">| is the same
+mechanism behind the pattern strings of \Cref{app:libdsl-pattern} and the
+enum-name lookup of \Cref{app:libdsl-enum}: a \verb|dsl::FixedString| lets a string
+live in a template argument so the table is fixed at compile time even when it
+is scanned at runtime.
+
+\section{Limits and Gotchas}
+
+\begin{itemize}
+  \item \textbf{The runtime path returns \texttt{long double}.}
+    \verb|LiteralSet::parse| stores its result in a \verb|long double|, so
+    handlers should return a value convertible to \verb|long double|. A
+    strong-typed unit is not practical here; use native UDLs for that.
+
+  \item \textbf{It is a linear, first-match-wins scan.} \verb|.parse| walks
+    the entries in declaration order and stops at the first suffix that is a
+    trailing match. Overlapping suffixes are therefore dangerous: a short
+    suffix like \verb|"m"| also matches \verb|"3.5_km"| (which ends in
+    ``m''). Register the most specific suffixes first, or use disjoint
+    suffixes, so the intended handler wins.
+
+  \item \textbf{A non-empty numeric prefix is required.} Matching uses
+    \verb|input.size() > suffix.size()|, so a bare \verb|"_km"| with no number
+    does not match. The numeric prefix is converted with \verb|std::stold|,
+    which parses leading numeric text and stops at the first non-numeric
+    character; malformed input can therefore produce a surprising partial
+    parse or throw \verb|std::invalid_argument| / \verb|std::out_of_range|.
+
+  \item \textbf{Expect exceptions.} An unknown suffix throws
+    \verb|std::runtime_error|, and bad numeric text can throw
+    \verb|std::invalid_argument| or \verb|std::out_of_range| from
+    \verb|std::stold|. Wrap \verb|parse_literal| calls that process external
+    input in a \verb|try|/\verb|catch|, as in the worked example.
+
+  \item \textbf{\texttt{parse\_literal} needs a static \texttt{literals}
+    member.} The \verb|dsl::CustomLiterals| mixin's static
+    \verb|parse_literal| method requires \verb|Derived::literals| to exist. It
+    is a static method, so call it as \verb|UnitsDSL::parse_literal(...)|, not
+    on an instance. Calling \verb|UnitsDSL::literals.parse(...)| directly is
+    always available and does not require the feature tag.
+
+  \item \textbf{Native UDLs are source-only.} A UDL cannot parse a string that
+    arrives at runtime; the compiler must see the literal. Conversely, native
+    UDL operators are ordinary C++ declarations, not a LibDSL API, so they are
+    entirely under your control and are not affected by the feature tag.
+
+  \item \textbf{Respect UDL naming rules.} Suffixes must start with an
+    underscore and should live in an \verb|inline namespace| (or be imported
+    with a \verb|using| declaration). Declaring them at global scope without a
+    namespace pollutes every translation unit that includes the wrapper.
+\end{itemize}

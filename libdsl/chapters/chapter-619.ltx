@@ -1,0 +1,348 @@
+\section{Embedding the MuLL Runtime}
+
+MuLL is a small, dynamically typed, lexically scoped language that ships with
+LibDSL. Unlike the CRTP feature mixins, it is a complete embeddable
+interpreter in its own top-level namespace \texttt{mull}. You include the same
+umbrella header and, when you want the native base packages, the aggregate
+installer header. There is no link step and no process-global interpreter
+state: each \texttt{mull::Runtime} is an independent object.
+
+\begin{verbatim}
+#include "LibDSL.hpp"
+#include "mull/stdlib/Stdlib.hpp"
+#include <cassert>
+#include <iostream>
+
+int main() {
+  // Constructor takes an ordered package discovery root list.
+  mull::Runtime vm({"/opt/mull/share/firestone/mull/stdlib"});
+  mull::stdlib::install(vm);          // register the five native packages
+  vm.stdoutSink = [](std::string_view text) { std::cout << text; };
+
+  auto result = vm.run("return 6 * 7;", "example.mull");
+  assert(result.number() == 42.0);
+  std::cout << result.text() << "\n";
+}
+\end{verbatim}
+
+By default the constructor tries \texttt{mull/stdlib} relative to the working
+directory and then a \texttt{mull/stdlib} next to \texttt{LibDSL.hpp}. Pass an
+explicit list of roots (installed packages normally live under
+\verb|<prefix>/share/firestone/mull/stdlib|), or an empty list to start with
+no discovery roots. \texttt{mull::stdlib::install(vm)} compiles five native
+package implementations into the application; there is no runtime compilation
+or dynamic shared-library ABI. Keep the \texttt{mull/stdlib/} and
+\texttt{mull/native/} trees beside the header if you embed them.
+
+\begin{table}[htbp]
+\centering
+\begin{tabular}{ll}
+\hline
+Method & Meaning \\
+\hline
+\texttt{run(source, name)} & Parse, validate, reduce the graph, and evaluate. \\
+\texttt{parse(source, name)} & Return the unoptimized tree without evaluation. \\
+\texttt{compile(source, name)} & Return the validated, optionally reduced program as an S-expression. \\
+\texttt{runFile(path)} & Bounded file read followed by \texttt{run}. \\
+\texttt{define(name, value, mutableBinding)} & Add a host global; duplicates throw. \\
+\texttt{get(name)} & Read the current value of a global binding. \\
+\texttt{registerLibrary(name, value)} & Register a native package implementation. \\
+\texttt{addLibraryPath(path)} & Append a discovery root. \\
+\texttt{loadLibrary(name)} & Import a package; returns nil on failure. \\
+\texttt{lastError()} & Last import diagnostic; successful imports clear it. \\
+\texttt{readSource(path)} & Bounded read of a source or rule file. \\
+\hline
+\end{tabular}
+\caption{The public \texttt{mull::Runtime} surface. \texttt{parse} and
+\texttt{compile} return \texttt{dsl::SExpr} values; \texttt{run} and
+\texttt{runFile} return \texttt{mull::Value}.}
+\end{table}
+
+The constructor also seeds a global host record named \texttt{G} (described
+below). \texttt{stdoutSink} is a \texttt{std::function<void(std::string\_view)>}
+that defaults to writing to \texttt{std::cout}; override it to route MuLL
+output to your own UI or log. Optional \texttt{stepObserver},
+\texttt{frameObserver}, and \texttt{callObserver} hooks are used by the native
+backend described in \Cref{app:libdsl-isa}.
+
+\section{Values and Host Interoperation}
+
+\texttt{mull::Value} is the universal value type that crosses the host and
+script boundary. It is a variant of nil, boolean, finite binary64 number, byte
+string, list, record, and function. A default-constructed value is nil. The
+aliases \texttt{Value::List}, \texttt{Value::Object},
+\texttt{Value::Native} (a \texttt{std::function<Value(const List\&)>}), and
+\texttt{Value::Function} make host bindings straightforward.
+
+\begin{verbatim}
+mull::Runtime vm;
+vm.define("limit", mull::Value(10.0));                  // host global
+vm.define("greet", mull::Value(mull::Value::Native(
+    [](const mull::Value::List& a) -> mull::Value {
+      mull::arity(a, 1);
+      return mull::Value(std::string("hello, ") + a[0].string());
+    })));
+
+auto v = vm.run("return greet(\"world\");");
+std::cout << v.string() << "\n";   // "hello, world"
+std::cout << vm.get("limit").number() << "\n";   // 10
+\end{verbatim}
+
+Accessors \texttt{number()}, \texttt{string()}, \texttt{list()},
+\texttt{object()}, \texttt{member(name)}, \texttt{call(args)},
+\texttt{text()}, \texttt{type()}, and \texttt{truth()} retrieve or coerce
+values; a wrong accessor throws \texttt{mull::Error}. \texttt{mull::arity(args,
+n)} validates argument counts. \texttt{text()} produces display text (not a
+serialization format): numbers use 17 significant digits and record keys are
+shown in sorted order. \texttt{type()} returns one of \texttt{nil},
+\texttt{bool}, \texttt{number}, \texttt{string}, \texttt{list},
+\texttt{record}, \texttt{function}.
+
+Only \texttt{nil} and \texttt{false} are falsey; zero and empty collections
+are truthy. Equality is structural, different kinds are unequal, functions
+compare by identity, and there is no implicit numeric-to-string coercion.
+Collections are structurally immutable: library updates return new values.
+
+\section{The Host Record \texttt{G}}
+
+Every runtime exposes a record \texttt{G} of core host services. Scripts call
+them with the member syntax \texttt{G:Name(args)}, which selects a member and
+calls it without an implicit receiver argument.
+
+\begin{table}[htbp]
+\centering
+\begin{tabular}{ll}
+\hline
+Service & Behaviour \\
+\hline
+\texttt{LoadLib(name)} & Import a package; converts failures to nil and records the message. \\
+\texttt{Native(name)} & Return a registered native package record. \\
+\texttt{GetStdout()} & Return a callable that writes one string to \texttt{stdoutSink}. \\
+\texttt{DieWith(value)} & Raise an error with the value's display text. \\
+\texttt{Assert(value)} & Throw if the value is falsey; otherwise return it. \\
+\texttt{Str(value)} & Produce display text for a value. \\
+\texttt{Type(value)} & Return the value's type name. \\
+\texttt{Len(value)} & Count string bytes, list elements, or record entries. \\
+\hline
+\end{tabular}
+\caption{The eight core services in the host record \texttt{G}. They are
+available to every script and to imported packages, but grant no filesystem
+or process capability beyond package discovery.}
+\end{table}
+
+\section{Packages and Discovery}
+
+A package is a MuLL source file. Discovery searches
+\verb|<root>/<name>/Package.mull| in root order; names may contain ASCII
+letters, digits, underscores, and hyphens. A package runs in an isolated
+environment containing only \texttt{G} and must return a record. It can define
+private bindings and return closures. Successful imports are cached per
+runtime and name; failed imports can be retried; recursive imports are
+detected. Once a file is found, its failure is reported rather than falling
+through to another root.
+
+\texttt{G:LoadLib(name)} converts discovery, parse, and evaluation exceptions
+to nil and records their message in \texttt{lastError()}; success clears that
+message, including cache hits. The idiom pairs it with \texttt{DieWith} and
+the \texttt{\$E?} string interpolation, which expands once to the last import
+error when a string literal is evaluated.
+
+\begin{verbatim}
+val Printf <- G:LoadLib("printf") or G:DieWith("Import Error: $E?");
+Printf:SetMainSink(G:GetStdout());
+Printf:Println("ready");
+
+val Sorted <- (G:LoadLib("sort") or G:DieWith("sort: $E?")):Ascending;
+Sorted([3, 1, 2]);          # [1, 2, 3]
+\end{verbatim}
+
+The five native \texttt{Package.mull} facades simply return
+\texttt{G:Native("name")}; their records must first be registered by
+\texttt{mull::stdlib::install(vm)} or an individual installer. Syntax and
+static semantic errors occur before any effects; runtime failures preserve
+earlier effects. Other runtime errors throw \texttt{mull::Error} with source
+name, line, and byte column.
+
+\section{The Standard Library}
+
+The standard library has two layers. Five native base packages are implemented
+in C++ under \texttt{mull/native/} and installed by
+\texttt{mull::stdlib::install}: they handle the workloads where interpreted
+code would be slow. About thirty portable packages are implemented in MuLL
+itself and imported through \texttt{G:LoadLib}; they favour small, clear
+algorithms over specialized data structures and share the same loader and
+execution budgets.
+
+\begin{table}[htbp]
+\centering
+\begin{tabular}{ll}
+\hline
+Native package & Members \\
+\hline
+\texttt{printf} & \texttt{SetMainSink}, \texttt{Format}, \texttt{Printf}, \texttt{Print}, \texttt{Println} \\
+\texttt{terminal} & \texttt{Write}, \texttt{Clear}, \texttt{Color} \\
+\texttt{math} & \texttt{Abs}, \texttt{Floor}, \texttt{Ceil}, \texttt{Sqrt}, \texttt{Pow}, \texttt{Min}, \texttt{Max}, \texttt{Pi} \\
+\texttt{text} & \texttt{Split}, \texttt{Join}, \texttt{Replace}, \texttt{Upper}, \texttt{Lower} \\
+\texttt{list} & \texttt{Range}, \texttt{Map}, \texttt{Filter}, \texttt{Fold}, \texttt{Push}, \texttt{Set} \\
+\hline
+\end{tabular}
+\caption{The five native base packages. \texttt{printf} formatting uses
+\texttt{\{\}} placeholders with literal \texttt{\{\{} / \texttt{\}\}};
+\texttt{terminal:Color} returns an ANSI SGR-wrapped string for integral codes
+0 to 107 and links to the styled output of \Cref{app:libdsl-terminal}.}
+\end{table}
+
+The portable packages group naturally. Data and composition:
+\texttt{option}, \texttt{result}, \texttt{function}, \texttt{predicate},
+\texttt{pair}, \texttt{sequence}, \texttt{slice}, \texttt{search},
+\texttt{sort}, \texttt{set}, \texttt{stack}, \texttt{queue}, \texttt{deque}.
+Numbers and collections: \texttt{vector}, \texttt{matrix},
+\texttt{statistics}, \texttt{integer}, \texttt{bit},
+\texttt{combinatorics}, \texttt{range}. Strings and application utilities:
+\texttt{string}, \texttt{ascii}, \texttt{csv}, \texttt{path}, \texttt{url},
+\texttt{semver}, \texttt{units}, \texttt{geometry}, \texttt{color},
+\texttt{assert}.
+
+\begin{table}[htbp]
+\centering
+\begin{tabular}{ll}
+\hline
+Example & Contract \\
+\hline
+\texttt{option:Some/Map/Bind} & Records \texttt{\{present,value\}}; \texttt{Bind} returns the callback result directly. \\
+\texttt{result:Ok/Err/Unwrap} & Failed results bypass callbacks; \texttt{Unwrap} calls \texttt{DieWith}. \\
+\texttt{sort:Ascending} & Stable insertion sort; input lists are unchanged. \\
+\texttt{set:Union} & Structural equality, stable first-occurrence order. \\
+\texttt{bit:ShiftLeft} & Unsigned 32-bit; left shift wraps modulo 2\textasciicircum{}32. \\
+\texttt{csv:Encode/Decode} & Doubled-quote escaping; decode accepts embedded newlines. \\
+\texttt{assert:Near} & Nonnegative absolute tolerance; failures throw via \texttt{DieWith}. \\
+\hline
+\end{tabular}
+\caption{Illustrative portable-package contracts. All use the same loader,
+fixed-arity functions, and the runtime's step, call-depth, frame, and
+collection-depth limits; invalid preconditions raise rather than clamp.}
+\end{table}
+
+Repeated list and string appends copy accumulated values, so many builders are
+quadratic in output length and insertion sort has quadratic comparisons. Use
+the native packages for large data workloads. Precise member lists and
+contracts for all thirty portable packages are documented in
+\texttt{LibDSL/mull/stdlib/README.md}, which is the authoritative catalogue.
+
+\section{MuLL Language Syntax}
+
+MuLL source is a sequence of statements. \texttt{val} declares an immutable
+binding, \texttt{var} a mutable cell, and \texttt{ref} an alias to an existing
+mutable cell (its initializer must be an identifier). Assignment uses
+\verb|<-| and is a statement. Functions are values written with \texttt{fn};
+blocks introduce scopes; braces-scoped declarations cannot be duplicated in
+the same scope. Statements require semicolons except blocks, \texttt{if}, and
+\texttt{while}.
+
+\begin{verbatim}
+val constant <- 10;
+var count <- 0;
+ref alias <- count;
+alias <- alias + 1;
+val square <- fn(x) { return x * x; };
+if count < constant { count <- square(count); }
+else { count <- 0; }
+while count < 5 { count <- count + 1; }
+return count;
+\end{verbatim}
+
+Conditions may be parenthesized, \texttt{else if} is supported,
+\texttt{break;} exits a loop (but cannot cross a function boundary),
+\texttt{return expression;} returns immediately and \texttt{return;} returns
+nil. At top level a return ends the run or package; otherwise the last
+statement value is the result. Top-level bindings persist across runs and
+closures retain live lexical environments; recursion is supported without
+tail-call elimination. Identifiers are case-sensitive ASCII; keywords are
+\texttt{val var ref fn if else while return break and or not true false nil};
+comments start with \verb|#| or \texttt{//}. Strings use double quotes with
+\texttt{\textbackslash{}n}, \texttt{\textbackslash{}r}, \texttt{\textbackslash{}t},
+\texttt{\textbackslash{}0}, \texttt{\textbackslash{}\textbackslash{}}, and
+\texttt{\textbackslash{}"} escapes.
+
+Values are \texttt{nil}, booleans, finite decimal numbers (with fraction and
+exponent), byte strings, lists \texttt{[1, "two", [3]]}, records
+\texttt{\{name: "MuLL", "other-key": 1\}}, and functions. Record access uses
+\texttt{r:name} or \texttt{r["name"]}; list and string indexing uses
+\texttt{xs[0]}. Indexes must be nonnegative integral numbers in range;
+missing keys throw. Collections are structurally immutable, so library
+updates return new values.
+
+\begin{table}[htbp]
+\centering
+\begin{tabular}{ll}
+\hline
+Operators (lowest precedence first) & Meaning \\
+\hline
+\texttt{or} / \texttt{and} & Short-circuit, returning an operand value. \\
+\texttt{== !=} / \texttt{< > <= >=} & Structural equality / numeric ordering. \\
+\texttt{+ -} & Numeric arithmetic; \texttt{+} also joins strings or lists. \\
+\texttt{* / \%} & Multiplication, division, remainder (\texttt{fmod}). \\
+unary \texttt{+ - ! not} & Numeric sign or Boolean negation. \\
+\texttt{:name [index] (args)} & Member, index, and call postfixes. \\
+\hline
+\end{tabular}
+\caption{Operator precedence, lowest first. Binary operators associate
+left-to-right; operands and arguments evaluate left-to-right; division or
+remainder by zero and nonfinite numeric results throw.}
+\end{table}
+
+\section{Graph Reduction and Rewrite Rules}
+
+Before evaluation, MuLL serializes source nodes as S-expressions of the form
+\verb|(op "text" (names ...) (site line column) child ...)|. It validates
+duplicate bindings, reference and assignment targets, immutable writes, and
+loop boundaries even in unreachable code. LibDSL then reduces a shared term
+graph outermost-first using directed \verb|(rewrite name pattern replacement)|
+forms from \texttt{LibDSL/rwbank/mull.sexpr}. The defaults simplify literal
+short circuits, \texttt{not} on Boolean or nil literals, and unary numeric
+plus. Reduction preserves operand effects and source sites but can change the
+number of execution steps. A snapshot, \texttt{mull::defaultGraphRules}, is
+embedded in \texttt{LibDSL.hpp} so header-only embeddings need no rule file.
+
+The rewrite engine is the \texttt{mull::GraphRewrite} member
+\texttt{runtime.rewrites}. \texttt{optimize} (default true) enables reduction
+and \texttt{maxSteps} (default 1000) bounds it. \texttt{loadRules(source)}
+replaces the rules transactionally; \texttt{loadDirectory(path)} loads sorted
+\verb|.sexpr| rewrite files, ignoring \verb|mull-native.sexpr| (which supplies
+native instruction tiles separately, see \Cref{app:libdsl-isa}). Custom rules
+are trusted and must preserve MuLL semantics and node shape. The reduction
+builds on the shared-term graph machinery described in
+\Cref{app:libdsl-grammars}; the S-expression format is the one from
+\Cref{app:libdsl-sexpr}.
+
+\section{Limits, Lifetime, and Gotchas}
+
+Host-configurable defaults live on the \texttt{mull::Runtime} object:
+\texttt{maxSteps=1000000}, \texttt{maxCallDepth=128},
+\texttt{maxFrames=100000}, and \texttt{maxSourceBytes=4194304} (4 MiB).
+\texttt{run} resets the step counter; nested imports and script callbacks
+share that budget, while frames count cumulatively for a runtime. Parser
+nesting, operator chains, and collection nesting are limited to 256;
+evaluator nesting is limited to 512. These limits count interpreter work, not
+native callback time or arbitrary host memory. A source or collection that
+exceeds a bound throws \texttt{mull::Error} rather than being silently
+truncated.
+
+Runtime objects cannot be copied or moved, and each instance is
+single-threaded (independent instances have independent state). C++ script
+callables borrow their runtime, so keep the runtime alive until the last call,
+and use \texttt{retainState} for native state that callbacks reference.
+Reentering \texttt{run} from a native callback throws; a native callback can
+instead invoke a function argument with \texttt{Value.call}. The environment
+arena is freed on runtime destruction.
+
+The language has no classes, no \texttt{catch} syntax, and no mutable
+collection elements; closures and late-bound names are resolved at runtime,
+so \texttt{compile} and \texttt{parse} are not proofs that every name will
+resolve. \texttt{\$E?} expands only once, on string evaluation. Numeric
+literals that overflow or round a nonzero value to zero are errors, and
+arithmetic follows binary64. Remember that the five native packages are
+compiled into the host by \texttt{mull::stdlib::install}; the portable ones
+are found on disk in \verb|<root>/<name>/Package.mull| and must remain
+accessible at a configured discovery root. For the command-line tool, native
+backend, ABI, and ISA catalogs, continue to \Cref{app:libdsl-isa}.

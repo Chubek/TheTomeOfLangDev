@@ -1,0 +1,318 @@
+\section{The Live Faculties and What ``Live'' Means}
+
+The header marks a large block as the ``LIBDSL LIVE FACULTIES''. It gathers the
+subsystems that support interactive, stateful, and host-integrated language
+tools: \texttt{dsl::live} for source management and syntax analysis,
+\texttt{dsl::terminal} and \texttt{dsl::escape} for styled output
+(\Cref{app:libdsl-terminal}), \texttt{dsl::cli} and \texttt{dsl::repl} for
+command schemas and editing (\Cref{app:libdsl-cli}), \texttt{dsl::synth} for
+language synthesis, and \texttt{dsl::repl::scripts} for POSIX subprocess
+scripting. This chapter focuses on that last faculty: the
+\texttt{libdsl-script} version 1 protocol. It is the part of the live
+faculties that actually crosses a process boundary.
+
+\texttt{dsl::live} itself is the shared substrate behind the interactive
+tools. It provides \texttt{live::SourceManager}, \texttt{live::SourceSpan},
+\texttt{live::SourceLocation}, \texttt{live::Diagnostic}, \texttt{live::FixIt},
+\texttt{live::Severity}, and a \texttt{live::Storage} backed by
+\texttt{std::pmr::memory\_resource}. On top of it, \texttt{live::analyze\_peg}
+and \texttt{live::analyze\_cfg} return \texttt{live::LexicalAnalysis} and
+\texttt{live::CursorAnalysis}, whose \texttt{live::SyntaxStatus} is
+\texttt{complete}, \texttt{incomplete}, or \texttt{invalid}. The REPL analysis
+engine, the bounded PEG/CFG analyzers from \Cref{app:libdsl-parsing} and
+\Cref{app:libdsl-grammars}, and the styled rendering all share these types.
+You rarely call them directly; they are what makes completion, highlighting,
+and multi-line continuation possible.
+
+The scripting subsystem lives in \texttt{dsl::repl::scripts}. It lets a host
+application delegate selected jobs (completion, highlighting, indentation,
+prompt, directives, evaluation, session events) to a trusted external
+executable over a small S-expression wire protocol. It is deliberately
+capability-safe: nothing in a request, a schema, or a protocol response can
+create a new native capability. The host installs the executable and its
+arguments in C++ and chooses exactly which hooks may run.
+
+\section{The \texttt{libdsl-script} v1 Wire Format}
+
+Every exchange is one S-expression line on a stream. A request has five
+fields; a response has five fields and echoes the correlation ID. The
+operation and the payload are atoms, and the payload is quoted so it can carry
+arbitrary text without being reinterpreted as syntax.
+
+\begin{verbatim}
+(libdsl-script 1 request ID OPERATION "payload")
+(libdsl-script 1 ok ID "payload")
+(libdsl-script 1 error ID "diagnostic")
+\end{verbatim}
+
+The first two atoms are the fixed tag \texttt{libdsl-script} and the version
+\texttt{1}. Field three is \texttt{request}, \texttt{ok}, or \texttt{error}.
+Field four is the correlation ID (a short identifier). Field five is a single
+quoted atom: the request payload, the successful result, or a diagnostic.
+\verb|encode_request(request, correlation, limit)| builds a request line and
+appends a newline; \verb|decode_response(wire, correlation, limit)| parses a
+response, checks the tag, version, field count, correlation ID, and that the
+last field is a quoted atom, and returns a \texttt{Result}. A malformed frame
+becomes \texttt{Status::protocol\_error}; an \texttt{error} frame becomes
+\texttt{Status::script\_error} with the diagnostic in \texttt{payload}.
+
+\begin{table}[htbp]
+\centering
+\begin{tabular}{ll}
+\hline
+Field & Value \\
+\hline
+1 & \texttt{libdsl-script} (fixed tag) \\
+2 & \texttt{1} (protocol version) \\
+3 & \texttt{request} / \texttt{ok} / \texttt{error} \\
+4 & Correlation ID, echoed unchanged in the response \\
+5 & Quoted atom: payload or diagnostic \\
+\hline
+\end{tabular}
+\caption{The five fields of a \texttt{libdsl-script} v1 frame. The wire is a
+single S-expression followed by a newline; the payload is always quoted.}
+\end{table}
+
+Identifiers are limited to 64 bytes of ASCII letters, digits, underscore, and
+hyphen. Payloads may not contain a NUL byte. \texttt{max\_wire\_bytes} is 4 MiB;
+\verb|encode_request| rejects a request whose operation, correlation ID, or
+payload violates these rules, and \verb|decode_response| rejects a frame that
+exceeds its byte limit with \texttt{Status::output\_limit}.
+
+\section{Transports and Environment Variables}
+
+A \texttt{scripts::Transport} selects how the request reaches the child and
+how the response returns. \texttt{LIBDSL\_SCRIPT\_TRANSPORT} always names the
+selected transport, and \texttt{LIBDSL\_SCRIPT\_OUTPUT\_LIMIT} always carries
+the response-plus-diagnostic byte budget. The child's environment is minimal
+(\texttt{PATH}, \texttt{LC\_ALL=C}, and these variables); it is not the host's
+environment.
+
+\begin{table}[htbp]
+\centering
+\begin{tabular}{lll}
+\hline
+Transport & Request channel & Response channel \\
+\hline
+\texttt{streams} & stdin & stdout \\
+\texttt{environment} & \texttt{LIBDSL\_SCRIPT\_REQUEST} & stdout (no stdin data) \\
+\texttt{pipes} & fd 3 (\texttt{LIBDSL\_SCRIPT\_INPUT\_FD}) & fd 4 (\texttt{LIBDSL\_SCRIPT\_OUTPUT\_FD}) \\
+\texttt{shared\_memory} & fd 3 (\texttt{LIBDSL\_SCRIPT\_SHM\_FD}) & shared slot, length header \\
+\hline
+\end{tabular}
+\caption{The four transports. In \texttt{pipes} and \texttt{shared\_memory}
+modes both stdout and stderr are diagnostic streams rather than the response.}
+\end{table}
+
+In \texttt{streams} mode the child reads the request from standard input and
+writes the response to standard output. In \texttt{environment} mode the whole
+request line is placed in \texttt{LIBDSL\_SCRIPT\_REQUEST} and stdin carries no
+data; the response still goes to stdout. In \texttt{pipes} mode the child reads
+fd 3 and writes fd 4, with \texttt{LIBDSL\_SCRIPT\_INPUT\_FD=3} and
+\texttt{LIBDSL\_SCRIPT\_OUTPUT\_FD=4} telling it which descriptors to use.
+
+\texttt{shared\_memory} is the most specialized: fd 3 is a shared memory object
+named by \texttt{LIBDSL\_SCRIPT\_SHM\_FD}. Two little-endian 32-bit lengths sit
+at offsets 0 and 4, the request starts at offset 8, and a bounded response slot
+follows. The child writes the response and its length before exiting, and the
+parent waits for the process to exit before reading. On non-Linux platforms
+\texttt{pipes} and \texttt{shared\_memory} are not supported
+(\texttt{process\_supported} returns false); \texttt{streams} and
+\texttt{environment} remain available.
+
+\begin{figure}[htbp]
+\centering
+\begin{tikzpicture}[tome diagram]
+\node[tome box] (h) at (-4,0) {Host (Extension / Runner)};
+\node[tome box dark] (w) at (-0.8,0) {libdsl-script v1 wire};
+\node[tome box] (t) at (2.6,1.2) {streams / environment};
+\node[tome box] (p) at (2.6,-1.2) {pipes / shared\_memory};
+\node[tome box accent] (c) at (5.4,0) {Trusted child process};
+\draw[tome arrow] (h) -- (w);
+\draw[tome arrow] (w) -- (t);
+\draw[tome arrow] (w) -- (p);
+\draw[tome arrow] (t) -- (c);
+\draw[tome arrow] (p) -- (c);
+\end{tikzpicture}
+\caption{A request is encoded, carried by one of four transports, handled by a
+trusted child, and returned as an \texttt{ok} or \texttt{error} frame whose
+\texttt{Result} the host inspects.}
+\end{figure}
+
+\section{The Runner: A Trusted Subprocess}
+
+\texttt{scripts::Runner} owns one trusted executable and its limits. Create it
+with \verb|Runner::trusted(command, limits, transport)| and execute requests
+with \verb|Runner::run(request)|. \texttt{command} is an absolute-path vector
+(the first element must begin with \texttt{/}); its size is bounded (at most 128
+arguments, each argument and the total vector limited to 64 KiB). The host is
+asserting trust in that executable, its arguments, and the resources it can
+reach. This capability is never manufactured from a directive, an
+S-expression, a PATH lookup, or a protocol response.
+
+\begin{verbatim}
+#include "LibDSL.hpp"
+#include <iostream>
+
+int main() {
+  namespace scripts = dsl::repl::scripts;
+
+  if (!scripts::process_supported(scripts::Transport::streams)) {
+    std::cerr << "POSIX scripting unavailable in this build\n";
+    return 1;
+  }
+
+  scripts::Limits limits;
+  limits.timeout      = std::chrono::milliseconds(500);
+  limits.input_bytes  = 8 * 1024;
+  limits.output_bytes = 8 * 1024;
+
+  // An absolute path to a trusted helper, never a PATH lookup.
+  auto runner = scripts::Runner::trusted(
+      {"/usr/local/libexec/mull-completion"},
+      limits, scripts::Transport::streams);
+
+  auto result = runner.run({"completion", "(prefix \"str\")"});
+  if (result.status == scripts::Status::ok)
+    std::cout << "payload: " << result.payload << "\n";
+  else
+    std::cerr << "status=" << int(result.status)
+              << " detail=" << result.payload << "\n";
+}
+\end{verbatim}
+
+\verb|Runner::run| assigns a monotonically increasing correlation ID, encodes
+the request, and (on a POSIX build) spawns the child with
+\texttt{posix\_spawn}, isolated descriptors, a minimal environment, and a
+bounded \texttt{poll} loop. It returns a \texttt{scripts::Result} with
+\texttt{status}, \texttt{payload}, \texttt{stderr\_data}, and
+\texttt{exit\_code}. The response's diagnostic bytes (stderr and, for the
+non-stream transports, stdout) are kept in \texttt{stderr\_data}; that field is
+untrusted and explicitly \emph{not} terminal-ready, so sanitize it (see
+\Cref{app:libdsl-terminal}) before display.
+
+\begin{table}[htbp]
+\centering
+\begin{tabular}{ll}
+\hline
+\texttt{Status} & Meaning \\
+\hline
+\texttt{ok} & A well-formed \texttt{ok} frame; payload in \texttt{payload}. \\
+\texttt{script\_error} & An \texttt{error} frame; diagnostic in \texttt{payload}. \\
+\texttt{invalid\_request} & Operation, ID, or payload failed validation. \\
+\texttt{protocol\_error} & Malformed or truncated response frame. \\
+\texttt{spawn\_error} / \texttt{process\_error} & Could not start or observe the child. \\
+\texttt{timeout} / \texttt{exit\_failure} & Deadline hit, or nonzero child exit. \\
+\texttt{output\_limit} & Response plus diagnostics exceeded the byte budget. \\
+\texttt{unsupported} & POSIX execution or the transport is unavailable. \\
+\hline
+\end{tabular}
+\caption{\texttt{scripts::Status} values. Every non-\texttt{ok} status carries
+a human-readable message in \texttt{Result::payload}.}
+\end{table}
+
+A matching child is simple: read the request line, parse the five fields,
+compute a result, and print one response line with the same correlation ID.
+For the \texttt{streams} transport a tiny trusted helper looks like this.
+
+\begin{verbatim}
+#!/usr/bin/env python3
+import sys
+req = sys.stdin.readline().strip()
+# (libdsl-script 1 request ID OPERATION "payload")
+parts = req.strip("()").split(None, 4)
+tag, version, kind, cid = parts[0], parts[1], parts[2], parts[3]
+op, payload = parts[4].split(None, 1)
+if kind == "request" and op == "completion":
+    answer = '(styled (text "strcat") (text "strcmp"))'
+    print(f'(libdsl-script 1 ok {cid} "{answer}")')
+else:
+    print(f'(libdsl-script 1 error {cid} "unknown operation")')
+\end{verbatim}
+
+\section{Installing Hooks with \texttt{Extension}}
+
+\texttt{scripts::Extension} is the host-facing registry. \verb|install(hook, runner)| attaches a \texttt{Runner} to one of seven \texttt{scripts::Hook}
+values: \texttt{completion}, \texttt{highlighting}, \texttt{indentation},
+\texttt{prompt}, \texttt{directive}, \texttt{evaluation}, and
+\texttt{session\_event}. \verb|has(hook)| reports whether one is installed,
+and \verb|invoke(hook, payload)| runs it, returning \texttt{Status::unsupported}
+when no runner is bound. The REPL owns interpretation of returned payloads;
+for example a completion hook returns a styled-text form that
+\Cref{app:libdsl-terminal} renders.
+
+\texttt{repl::Directives::bind\_script(path, runner)} (from
+\Cref{app:libdsl-cli}) is the other entry point. It binds a validated
+directive path to a runner, serializes the parsed command path, options, and
+positionals into a deterministic S-expression payload, and calls
+\verb|runner.run({"directive", payload})|. Only directive lines whose schema
+path was explicitly bound to a script can trigger a subprocess.
+
+\begin{verbatim}
+dsl::repl::scripts::Extension ext;
+ext.install(dsl::repl::scripts::Hook::highlighting,
+            dsl::repl::scripts::Runner::trusted(
+                {"/usr/local/libexec/mull-highlight"}));
+
+if (ext.has(dsl::repl::scripts::Hook::highlighting)) {
+  auto r = ext.invoke(dsl::repl::scripts::Hook::highlighting,
+                      "(source \"val x <- 1;\")");
+  if (r.status == dsl::repl::scripts::Status::ok)
+    std::cout << r.payload << "\n";   // host decides what the payload means
+}
+\end{verbatim}
+
+\section{Output Budgets and Diagnostics}
+
+\texttt{scripts::Limits} has three fields: \texttt{timeout} (default 1000 ms,
+capped at five minutes), \texttt{input\_bytes} (default 64 KiB, the request
+budget), and \texttt{output\_bytes} (default 64 KiB, stdout and stderr
+\emph{combined}). All three are validated when \verb|Runner::trusted| is called:
+zero, over-4-MiB, or non-positive timeouts are rejected. The same
+\texttt{output\_bytes} value is exported to the child as
+\texttt{LIBDSL\_SCRIPT\_OUTPUT\_LIMIT}, so a cooperative helper knows how much
+it may emit.
+
+The runner enforces the budget while reading: if the child produces more than
+\texttt{output\_bytes} across its output channels, the result is
+\texttt{Status::output\_limit}. A child that produces no response but exits
+successfully can still yield \texttt{protocol\_error} after
+\verb|decode_response| rejects the empty frame. \texttt{stderr\_data} is
+captured separately and never merged into \texttt{payload}; treat it as raw,
+untrusted bytes. Timeouts are checked against a steady-clock deadline in the
+poll loop, so a hung child is reaped with \texttt{Status::timeout} rather than
+blocking the host forever. These are resource budgets, not security sandboxes
+or wall-clock guarantees for arbitrary native code.
+
+\section{Limits and Gotchas}
+
+The whole POSIX path is gated by \texttt{LIBDSL\_LIVE\_POSIX}. The header
+defines it to 1 on Unix and Apple platforms and 0 elsewhere, and you may
+override it at compile time. It is one of the optional switches (alongside
+\texttt{LIBDSL\_ENABLE\_LUA} and \texttt{LIBDSL\_ISA\_DIR}) described in
+\Cref{app:libdsl-intro}; the header itself already includes
+\texttt{<memory\_resource>} and the standard headers it needs. On a build with
+\texttt{LIBDSL\_LIVE\_POSIX=0}, \verb|Runner::run| returns
+\texttt{Status::unsupported} and \texttt{process\_supported} returns false.
+\verb|process_supported(Transport::pipes)| and
+\verb|process_supported(Transport::shared_memory)| additionally require Linux.
+
+Trust is the central gotcha. \verb|Runner::trusted| demands an absolute path;
+a relative command, an empty vector, or an over-long argument is rejected. The
+child inherits a deliberately small environment and isolated descriptors, but
+it is still a real process with the host's privileges. Never point a runner at
+an executable derived from user input, a directive, or a wire payload. The
+protocol carries data, not capability: an \texttt{error} frame is diagnostic
+text, not permission to do anything else. Correlation IDs are process-local
+counters, echoed to detect mismatched or stale responses, not authentication
+tokens.
+
+Finally, keep the wire small and well-formed. The operation and correlation ID
+must be short identifiers, the payload must be NUL-free and quoted, and both
+sides must agree on the transport (the child learns it from
+\texttt{LIBDSL\_SCRIPT\_TRANSPORT} and the relevant \texttt{\_FD} variables).
+Prefer \texttt{streams} for portability; use \texttt{pipes} or
+\texttt{shared\_memory} only on Linux when you need stdout and stderr reserved
+for diagnostics. For hook payloads that carry styled text or completions,
+sanitize and render them through the terminal faculties in
+\Cref{app:libdsl-terminal} rather than writing them straight to the terminal.

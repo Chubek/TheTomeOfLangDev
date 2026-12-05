@@ -1,0 +1,333 @@
+% chapter-601.ltx -- What LibDSL Is and How to Include It
+% Appendix Z. Orientation, inclusion, the two-layer API, compile switches,
+% and a first complete DSL. User-facing usage guidance only.
+
+\section{What You Are Holding}
+
+This appendix is a user guide. It assumes you have a C++20 project and want
+to embed a small, typed domain-specific language in it using the toolkit that
+ships with this book under \path{LibDSL/}. It does not explain how to build a
+DSL toolkit, how the mixins are put together internally, or how one would
+design such a library from scratch. Those are interesting questions, but they
+are not the ones this appendix answers. Here the question is always the same:
+you have a job to do, which handle do you reach for, how do you call it, and
+what will go wrong if you call it the wrong way.
+
+LibDSL is a single, header-only C++20 library. Everything it offers lives in
+one umbrella header, \verb|LibDSL.hpp|, which sits in the \path{LibDSL/}
+directory. There is nothing to link, nothing to configure with a build system,
+and no compiled artefact to install. You add the directory to your include
+path, write \verb|#include "LibDSL.hpp"|, and the whole toolkit is available.
+If a colleague asks what the dependency list is, the accurate answer is
+"the standard library and a C++20 compiler".
+
+The library is deliberately self-contained at the source level. It relies on
+C++20 language features -- concepts, class-type non-type template parameters,
+and constexpr lambdas -- so an older language standard will not do. It also
+embeds a copy of \verb|magic_enum| version 0.9.8 (MIT licensed) to provide its
+enum-reflection faculties; that copy is pasted into the umbrella header rather
+than fetched from the network. The practical consequence for you is that a
+fresh checkout compiles offline, with no package manager step in between.
+
+Because the entire implementation is in a header, compile times are the main
+cost you will notice. Every translation unit that includes the umbrella header
+parses a large amount of template code. The following chapters are the map to
+what you get for that cost. \Cref{app:libdsl-mixins}
+covers the composition mechanism, \Cref{app:libdsl-pipeline} and
+\Cref{app:libdsl-pattern} cover two of the most-used faculties, and
+\Cref{app:libdsl-values} covers the value and error helpers. The remaining
+chapters document the larger standalone subsystems. If you are new to the
+idea of embedding a language inside a host language, \Cref{ch:dsl-internal} supplies
+the background terminology this guide assumes.
+
+\section{Including the Header and Compiling}
+
+The minimal compile line for a program that uses LibDSL is short. Suppose your
+file \verb|main.cpp| includes the header and you keep the \path{LibDSL/}
+directory next to it:
+
+\begin{verbatim}
+g++ -std=c++20 -I. -Ipath/to/LibDSL main.cpp -o app
+\end{verbatim}
+
+The two ingredients that matter are \verb|-std=c++20| and an include path that
+reaches \verb|LibDSL.hpp|. On a conforming Clang toolchain the equivalent is
+\verb|clang++ -std=c++20 ...|. On MSVC the equivalent is \verb|/std:c++20|.
+No \verb|-l| flags are needed for the ordinary faculties: there is no
+\verb|libdsl.a| and no shared object. If you forget \verb|-std=c++20| the
+diagnostics are typically about concepts, \verb|requires|, or string literals
+used as template arguments; that is the first thing to check when a build that
+worked elsewhere suddenly fails.
+
+One include is all that is required \emph{to make the library work}. The
+umbrella header pulls in the standard-library headers it needs -- it includes,
+among many others, \verb|<memory_resource>| itself -- so you never add an
+extra \verb|#include| just to satisfy LibDSL. The standard headers shown in
+this guide's programs (\verb|<iostream>|, \verb|<string>|, and so on) are there
+for the example program's own I/O and data, not to prop up the toolkit. This
+is worth stating plainly because a reader looking at the amount of code behind
+one header often assumes some companion include is missing.
+
+There is one exception to "no linking". Some optional faculties are gated
+behind compile definitions and, in one case, an external library. These are
+the switches you may set on the command line with \verb|-D| (or in your build
+configuration). They are summarised in the table below.
+
+\begin{center}
+\begin{tabular}{lp{0.42\linewidth}p{0.30\linewidth}}
+\hline
+Switch & Effect when defined & Default \\
+\hline
+\texttt{LIBDSL\_ENABLE\_LUA} & Enables the Lua hooks in the preprocessor;
+requires the Lua development headers and a link to the Lua library. & Off \\
+\texttt{LIBDSL\_LIVE\_POSIX} & Gates the POSIX-only live/scripting faculties
+(subprocesses, pipes, shared memory). & Auto-detected: 1 on Unix / macOS,
+0 elsewhere \\
+\texttt{LIBDSL\_ISA\_DIR} & A path to the instruction-catalog \path{.isa}
+files used by the ISA loader. & Catalogs beside the header \\
+\hline
+\end{tabular}
+\end{center}
+
+A few precision notes on that table. \verb|LIBDSL_LIVE_POSIX| is set
+automatically from platform macros when you do not define it yourself, so on a
+Linux or macOS host the live faculties are present without any action on your
+part; you can force it to \verb|0| to compile them out. \verb|LIBDSL_ENABLE_LUA|
+is the only switch that changes your link step: defining it pulls in
+\verb|<lua.hpp>| and you must add the Lua library to the link line. If you are
+not using the preprocessor's Lua hooks, leave all three switches alone; the
+default build is the one described at the top of this section. The scripting
+faculties also read environment variables at runtime (names beginning with
+\verb|LIBDSL_SCRIPT_|); those are runtime configuration, not compile switches,
+and are covered in \Cref{app:libdsl-script}.
+
+\section{The Umbrella Header and the Wrapper-Header Pattern}
+
+You can include \verb|LibDSL.hpp| directly in every file that needs it, and for
+a quick experiment that is perfectly fine. For a real project, however, the
+recommended pattern is a thin wrapper header: one header of your own that
+includes the umbrella header once and declares the specific DSL your
+application uses. End-user code then includes only your wrapper, never
+\verb|LibDSL.hpp| directly.
+
+The reason is partly tidiness and partly insulation. The umbrella header is
+large and defines many names in namespace \verb|dsl|; your application does not
+need to know about all of them. A wrapper lets you decide exactly which
+feature set your DSL exposes, add your own domain methods, and change that
+choice later without touching every translation unit. It also gives you one
+place to put the \verb|#include| so the heavy parse happens behind a stable,
+small interface. A typical wrapper, \verb|mydsl.hpp|, looks like the listing
+below. It includes the umbrella header, then declares a DSL type by inheriting
+from \verb|dsl::DSL| and listing the desired feature tags; the mechanics of
+that inheritance are the subject of \Cref{app:libdsl-mixins}.
+
+\begin{verbatim}
+// File: mydsl.hpp -- the thin wrapper header.
+#pragma once
+#include "LibDSL.hpp"   // the only place the umbrella header is named
+
+// The application's DSL. Downstream code includes "mydsl.hpp" only.
+struct CalcDSL : dsl::DSL<CalcDSL, dsl::Pipeline, dsl::Operators> {
+    int base = 0;       // ordinary domain state lives here too
+
+    auto compute(int x) const {
+        return CalcDSL::wrap(x)
+             | dsl::pipe([this](int v){ return v + base; })
+             | dsl::pipe([](int v){ return v * 2; });
+    }
+
+    auto in_range(int lo, int hi) const {
+        auto ge = dsl::predicate([lo](int v){ return v >= lo; });
+        auto le = dsl::predicate([hi](int v){ return v <= hi; });
+        return ge & le;                 // a composable validator
+    }
+};
+\end{verbatim}
+
+Notice what the wrapper does and does not do. It does not reimplement any
+facility; it only selects them and adds domain-specific methods. It does not
+hide the fact that this is C++ -- your DSL object is an ordinary value you can
+construct, copy, and pass around. And it keeps the include of the enormous
+header out of the rest of your codebase.
+
+\section{A First Complete DSL}
+
+To make the pattern concrete, here is a complete, runnable program split into
+the wrapper header above and a \verb|main.cpp|. The wrapper is exactly the
+listing in the previous section; the driver below includes it and uses the DSL.
+This is the smallest end-to-end example that exercises both a transformation
+chain and a composed predicate, the two faculties detailed in
+\Cref{app:libdsl-pipeline}.
+
+\begin{verbatim}
+// File: main.cpp -- includes only the wrapper, never LibDSL.hpp.
+#include "mydsl.hpp"
+#include <iostream>
+
+int main() {
+    CalcDSL calc;
+    calc.base = 3;
+
+    // (1) A transformation chain: (4 + base) * 2 == 14.
+    int value = calc.compute(4);
+    std::cout << "value = " << value << "\n";
+
+    // (2) A reusable validator built from composable predicates.
+    auto ok = calc.in_range(0, 20);
+    std::cout << "in range = " << std::boolalpha << ok(value) << "\n";
+
+    // The same transformation helpers also work without a DSL object.
+    int direct = 10 | dsl::pipe([](int x){ return x + 5; });
+    std::cout << "direct = " << direct << "\n";
+}
+\end{verbatim}
+
+Compile it with \verb|g++ -std=c++20 -I. -Ipath/to/LibDSL main.cpp -o app|
+and run it; the output is \verb|value = 14|, \verb|in range = true|, and
+\verb|direct = 15|. Three observations are worth carrying forward. First, the
+DSL object is just a normal C++ value with a member (\verb|base|) and methods.
+Second, the mixed-in facilities (\verb|wrap|, \verb|pipe|, \verb|predicate|)
+are reached either through the object or as free functions in namespace
+\verb|dsl|. Third, the last line shows that the pipeline operator works on any
+value: it is keyed to the \verb|dsl::pipe| wrapper by argument-dependent
+lookup, not to the DSL object. That last fact is a recurring theme: many of
+the toolkit's helpers are usable on their own, with no \verb|dsl::DSL| base
+class at all.
+
+\section{The Two-Layer API}
+
+It is helpful, before diving into individual faculties, to sort the whole
+toolkit into two layers. Keeping this distinction straight saves a lot of
+confusion about whether you "need to declare a DSL" before calling something.
+
+The first layer is the CRTP mixin layer. You declare a struct deriving from
+\verb|dsl::DSL<Derived, Features...>| and list zero or more feature tags such
+as \verb|dsl::Pipeline|, \verb|dsl::AST|, or \verb|dsl::Monadic|. A tag
+\emph{selects} a faculty: it opts your DSL into a family of behaviour. A few
+tags also contribute a small set of member conveniences to the derived type,
+but the bulk of every faculty's API lives in namespace \verb|dsl| as free
+types and functions, always available whether or not you listed a tag. This
+is the layer for building a named, reusable DSL object that bundles a chosen
+feature set with your own domain methods. Its centre of gravity is
+\Cref{app:libdsl-mixins}.
+
+The second layer is the standalone subsystem layer. These are ordinary types,
+free functions, and namespaces in \verb|dsl| that you call directly after
+including the header: value and error helpers such as \verb|dsl::Lazy|,
+\verb|dsl::Maybe|, and \verb|dsl::Result| (\Cref{app:libdsl-values}); enum
+reflection (\Cref{app:libdsl-enum}); S-expressions and e-graphs
+(\Cref{app:libdsl-sexpr}); serialization (\Cref{app:libdsl-io}); visitors and
+static regular expressions (\Cref{app:libdsl-visitors}); grammars, graphs, and
+unification (\Cref{app:libdsl-grammars}); terminal capabilities
+(\Cref{app:libdsl-terminal}); command schemas, the REPL, and the synthesizer
+(\Cref{app:libdsl-cli}); live scripting (\Cref{app:libdsl-script}); the MuLL
+runtime (\Cref{app:libdsl-mull}); and the instruction catalogs under
+\verb|dsl::isa| (\Cref{app:libdsl-isa}). A handful of the CRTP feature tags
+are in fact just "presence markers" for this second layer: including the tag
+advertises that a DSL uses a faculty, but the actual work is done by free
+functions or standalone types that need no DSL object.
+
+The diagram below sketches that split. The mixin layer sits on top of, and
+freely reaches into, the standalone layer; you are equally free to use the
+standalone layer on its own.
+
+\begin{figure}[htbp]
+\centering
+\begin{tikzpicture}[tome diagram]
+\node[tome box dark] (app) at (0,0) {Your application code};
+\node[tome box accent] (dsl) at (0,-1.4) {\texttt{dsl::DSL<Derived, Features...>}};
+\node[tome box] (free) at (-3.2,-2.9) {Standalone types / free functions};
+\node[tome box] (sub) at (3.2,-2.9) {Standalone subsystems};
+\draw[tome arrow] (app) -- (dsl);
+\draw[tome arrow] (app) -- (free);
+\draw[tome arrow] (app) -- (sub);
+\draw[tome arrow] (dsl) -- (free);
+\draw[tome arrow] (dsl) -- (sub);
+\end{tikzpicture}
+\caption{The mixin layer (a named DSL object) and the standalone layer (types
+and subsystems callable on their own) both rest on the single umbrella header.}
+\end{figure}
+
+The table below gives a compact comparison to anchor the choice.
+
+\begin{center}
+\begin{tabular}{lp{0.40\linewidth}p{0.40\linewidth}}
+\hline
+& CRTP mixin layer & Standalone layer \\
+\hline
+How you reach it & Derive \texttt{dsl::DSL<...>}, list feature tags & Call
+\texttt{dsl::} names directly \\
+Typical handle & A named DSL object with methods & A type or free function \\
+Needs a DSL object? & Yes, by construction & No \\
+Best for & A reusable, named language with a fixed feature set & One-off helpers
+and larger subsystems \\
+Documented in & \Cref{app:libdsl-mixins} & \Cref{app:libdsl-values} onward \\
+\hline
+\end{tabular}
+\end{center}
+
+\section{How to Read These Chapters}
+
+Each of the following chapters is written to be read on its own. It states what
+a faculty is for, lists the public handles, shows at least two complete C++20
+examples, points out the limits and gotchas, and cross-references the chapters
+that share its types. The examples are intentionally small and self-contained;
+every one of them assumes the wrapper-header pattern from this chapter or a
+direct \verb|#include "LibDSL.hpp"|. You can type them into a single
+translation unit and compile them with the one-line command above.
+
+One caution about reading the header alongside this guide. The large comment
+block at the top of \verb|LibDSL.hpp| -- its "FEATURE REFERENCE" and "FULL
+EXAMPLES" sections -- is a quick orientation sketch. It is partly
+illustrative: a few of its sample snippets are aspirational and will not
+compile literally as written (for instance a match-table handler written to
+take a single event argument, when the real dispatcher passes the key as an
+additional first argument). The precise, authoritative reference is the
+documentation comment immediately above each individual struct, class, and
+free function further down the header. The examples in this appendix were
+checked against that in-code reference and against a real C++20 compiler;
+where a top-of-file sketch needs adjusting, the relevant chapter says so.
+
+A word on notation. Inline identifiers are shown in a monospaced face, and
+code or wire formats are shown in verbatim blocks. The lettered appendix
+chapters are cross-referenced by name; when a chapter mentions a sibling, the
+reference points to the chapter that treats that faculty in depth rather than
+repeating the explanation here. Where a faculty connects to material earlier
+in the book, a real chapter cross-reference is given -- for example
+\Cref{ch:dsl-internal} for embedding terminology -- but the appendix never invents a
+book label that the main text does not define.
+
+\subsection{Limits and Gotchas}
+
+A few boundaries are worth stating up front, because they account for most
+early surprises.
+
+\begin{itemize}
+\item \textbf{C++20 is a hard requirement.} Compiling as C++17 produces
+template and concept errors that look unrelated to your code. Set the standard
+flag first.
+\item \textbf{Header-only means compile-time cost, not link-time cost.} Including
+the umbrella header in many translation units increases parse time. The
+wrapper-header pattern does not remove that cost, but it confines the include
+to one place and gives you a stable seam for precompiled headers.
+\item \textbf{No external dependencies by default.} The moment you define
+\verb|LIBDSL_ENABLE_LUA| you take on a real external dependency and must link
+Lua. Do not define it unless you use the preprocessor's Lua hooks.
+\item \textbf{The umbrella header defines a lot of names.} Prefer the wrapper
+header so your application code is not exposed to every \verb|dsl::| symbol.
+Some helper names are short; keep your own identifiers out of namespace
+\verb|dsl|.
+\item \textbf{Value helpers are standalone.} You do not need a
+\verb|dsl::DSL| object to use \verb|dsl::Lazy|, \verb|dsl::Maybe|,
+\verb|dsl::Result|, or \verb|dsl::memoize|. Reaching for a DSL base class to
+use them is unnecessary ceremony.
+\item \textbf{Thread safety is not provided} by the caching and deferred
+helpers; see \Cref{app:libdsl-values}. If you share such an object between
+threads, add your own synchronisation.
+\end{itemize}
+
+With the include, the compile line, and the two-layer mental model in place,
+you are ready to compose a feature set. \Cref{app:libdsl-mixins} takes up
+exactly that: how to declare a \verb|dsl::DSL| type, what the thirteen feature
+tags contribute, and how to fix the compile errors you are most likely to
+meet.

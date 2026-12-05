@@ -1,0 +1,330 @@
+\section{Orientation: Codecs and Byte Streams Are Yours to Define}
+
+LibDSL does not ship a fixed wire format. Instead it gives you two small,
+orthogonal abstractions and three concepts, then steps out of the way: you
+supply a backend that decides the syntax, the operations, the return types, and
+the error policy. This is what the two feature tags \texttt{Serialization} and
+\texttt{AbstractIO} mark in a \texttt{dsl::DSL<...>} declaration. As with the
+faculties of \Cref{app:libdsl-intro}, their \texttt{Mixin} bases are empty
+markers; the handles you actually call are free types in namespace \texttt{dsl}.
+Include the umbrella header \texttt{LibDSL.hpp} (or your thin wrapper header)
+and there is nothing to link.
+
+There are two independent halves:
+
+\begin{itemize}
+\item A \emph{codec} turns typed values into bytes and back. The concept
+\texttt{SerializerBackend} describes the writing side,
+\texttt{DeserializerBackend} the reading side, and the adapters
+\texttt{dsl::Serializer<Backend>} and \texttt{dsl::Deserializer<Backend>}
+borrow a backend and forward to it.
+\item A \emph{byte transport} moves raw bytes. The concept \texttt{IOBackend}
+describes it, and \texttt{dsl::IO<Backend>} adds safe bulk primitives
+(\texttt{read\_exact}, \texttt{write\_all}) plus optional \texttt{seek} and
+\texttt{tell}.
+\end{itemize}
+
+This chapter is about using those handles: what each concept requires of your
+backend, how the adapters behave, how to define a codec and a transport, and
+how errors and short transfers are handled. For a concrete, ready-made binary
+format that is \emph{not} a general codec, see \texttt{encode\_sexpr} in
+\Cref{app:libdsl-sexpr}; for a buffered byte stream built on top of
+\texttt{IO}, see \texttt{BinaryStream} in \Cref{app:libdsl-visitors}.
+
+\section{The Three Concepts}
+
+A concept here is just a compile-time contract checked at the call site. You do
+not inherit from anything; your backend simply has to provide the named member
+functions.
+
+\texttt{SerializerBackend<B, T, Output>} is satisfied when, given a
+\texttt{B\&}, a \texttt{const T\&}, and an \texttt{Output\&}, the expression
+\texttt{backend.serialize(value, output)} is valid. Notice that the value is
+always passed as \texttt{const}, and the output is a mutable reference supplied
+by the caller. The concept is parameterised by both \texttt{T} and
+\texttt{Output}, so a single backend may offer several \texttt{serialize}
+overloads for different value and output types.
+
+\texttt{DeserializerBackend<B, T, Input>} is satisfied when
+\texttt{backend.template deserialize<T>(input)} is valid given a \texttt{B\&}
+and an \texttt{Input\&}. The value type is a template argument on the
+function, not deduced from a destination argument; this is why the adapter
+asks you to name \texttt{T} explicitly when reading.
+
+\texttt{IOBackend<B>} is satisfied when, for a
+\texttt{std::span<std::byte>} output span and a
+\texttt{std::span<const std::byte>} input span, both
+\texttt{backend.read(out)} and \texttt{backend.write(in)} are valid and their
+results convert to \texttt{std::size\_t}. The returned count is the number of
+bytes transferred. A zero \texttt{read} means end of input; short reads and
+short writes are explicitly allowed, which is why \texttt{IO} provides looping
+helpers.
+
+\section{The IO Adapter and Its Contract}
+
+\texttt{dsl::IO<Backend>} wraps a borrowed backend. Its constructor takes a
+\texttt{Backend\&}; because it stores a reference, the backend must outlive the
+\texttt{IO} object (the same lifetime rule applies to \texttt{Serializer} and
+\texttt{Deserializer}). The public members are:
+
+\begin{itemize}
+\item \texttt{read(std::span<std::byte>)} --
+returns the transferred count and throws \texttt{std::runtime\_error} if the
+backend reports a count larger than the span.
+\item \texttt{write(std::span<const std::byte>)} -- likewise, with the same
+guard against impossible counts.
+\item \texttt{read\_exact(std::span<std::byte>)} -- loops until the whole span
+is filled; a zero \texttt{read} before completion throws
+\texttt{std::runtime\_error("unexpected I/O EOF")}.
+\item \texttt{write\_all(std::span<const std::byte>)} -- loops until everything
+is written; a zero \texttt{write} throws
+\texttt{std::runtime\_error("I/O write made no progress")}.
+\item \texttt{seek(position)} and \texttt{tell()} -- available only if the
+backend itself provides \texttt{seek} and \texttt{tell}; they are constrained,
+so a backend without them still satisfies \texttt{IOBackend}.
+\end{itemize}
+
+The byte-I/O protocol is intentionally minimal: no buffering, no framing, no
+endianness, no error codes. Counts carry the only flow control, and exceptional
+conditions surface as C++ exceptions. If your transport is a socket that can
+return "would block", encode that as a short or zero transfer and let
+\texttt{read\_exact}/\texttt{write\_all} loop, or throw from the backend and
+catch it at the boundary. This design keeps \texttt{IO} usable for in-memory
+buffers, files, pipes, GUIs, and test doubles alike.
+
+\section{A First Worked Example: An In-Memory Transport}
+
+The following backend stores bytes in a \texttt{std::vector<std::byte>}. Its
+\texttt{read} and \texttt{write} satisfy \texttt{IOBackend}. We drive it through
+\texttt{dsl::IO} to frame a payload with a small length header, then read the
+frame back with \texttt{read\_exact}. The example is complete C++20.
+
+\begin{verbatim}
+#include "LibDSL.hpp"
+#include <cstddef>
+#include <cstdint>
+#include <iostream>
+#include <span>
+#include <vector>
+
+// A byte transport: read/write return transferred counts.
+struct MemoryIO {
+    std::vector<std::byte> buffer;
+    std::size_t pos = 0;
+
+    std::size_t read(std::span<std::byte> out) {
+        std::size_t n = 0;
+        while (n < out.size() && pos < buffer.size())
+            out[n++] = buffer[pos++];
+        return n;                       // zero means EOF
+    }
+    std::size_t write(std::span<const std::byte> in) {
+        buffer.insert(buffer.end(), in.begin(), in.end());
+        return in.size();               // short writes allowed too
+    }
+    // Optional: seek/tell let IO expose seek(position)/tell().
+    void seek(std::size_t p) { pos = p; }
+    std::size_t tell() const { return pos; }
+};
+
+int main() {
+    using namespace dsl;
+    MemoryIO transport;
+    IO<MemoryIO> io(transport);
+
+    // Frame = 4-byte little-endian length + payload bytes.
+    const char payload[] = "libdsl";
+    std::uint32_t len = 6;
+    std::array<std::byte, 4> header{};
+    for (unsigned i = 0; i < 4; ++i)
+        header[i] = static_cast<std::byte>((len >> (8 * i)) & 0xff);
+    io.write_all(header);
+    io.write_all(std::as_bytes(std::span(payload, len)));
+
+    // Rewind and read the frame back exactly.
+    io.seek(0);
+    std::array<std::byte, 4> rheader{};
+    io.read_exact(rheader);
+    std::uint32_t rlen = 0;
+    for (unsigned i = 0; i < 4; ++i)
+        rlen |= std::to_integer<std::uint32_t>(rheader[i]) << (8 * i);
+    std::vector<std::byte> body(rlen);
+    io.read_exact(body);
+    std::string text(reinterpret_cast<const char*>(body.data()), body.size());
+    std::cout << "got: " << text << "\n";   // got: libdsl
+    static_assert(IOBackend<MemoryIO>);
+}
+\end{verbatim}
+
+A few things to notice. \texttt{write\_all} and \texttt{read\_exact} absorb the
+loop for short transfers, so the framing code stays linear. \texttt{seek} and
+\texttt{tell} are optional: I provided them, so \texttt{io.seek(0)} compiles;
+a transport without them would still satisfy \texttt{IOBackend} and you would
+simply not call those members. \texttt{static\_assert(IOBackend<MemoryIO>)}
+documents the contract at compile time.
+
+\section{The Serializer and Deserializer Adapters}
+
+\texttt{dsl::Serializer<Backend>} and \texttt{dsl::Deserializer<Backend>} are
+thin, borrowed wrappers. Construct one from a backend reference, then call:
+
+\begin{itemize}
+\item \texttt{ser.serialize(value, output)} -- constrained by
+\texttt{SerializerBackend<Backend, T, Output>}; it returns whatever the
+backend's \texttt{serialize} returns, via \texttt{decltype(auto)}.
+\item \texttt{des.deserialize<T>(input)} -- constrained by
+\texttt{DeserializerBackend<Backend, T, Input>}; the \texttt{T} is explicit,
+the input type is deduced, and the return type is again forwarded from the
+backend.
+\end{itemize}
+
+Because the adapters only check concepts at the call site, a compile error here
+usually means "your backend does not have a matching \texttt{serialize} or
+\texttt{deserialize<T>} member for this \texttt{T} and this output/input type".
+That is a feature: the error points at the missing overload instead of a deep
+template failure. The adapters do no buffering and own no state; all policy
+(format, error handling, ownership) lives in your backend.
+
+\section{A Second Worked Example: A Text Codec}
+
+This backend serialises any streamable value as one text line into an
+\texttt{std::ostream} and reads a \texttt{T} back from an \texttt{std::istream}.
+It satisfies both the serializer and deserializer concepts. We wrap it in both
+adapters and round-trip an \texttt{int} and a \texttt{std::string}.
+
+\begin{verbatim}
+#include "LibDSL.hpp"
+#include <iostream>
+#include <sstream>
+#include <string>
+
+// A codec: serialise to an Output, deserialise<T> from an Input.
+struct TextCodec {
+    template <class T>
+    void serialize(const T& value, std::ostream& out) {
+        out << value << '\n';           // one value per line
+    }
+    template <class T>
+    T deserialize(std::istream& in) {
+        T value{};
+        in >> value;
+        return value;
+    }
+};
+
+int main() {
+    using namespace dsl;
+    TextCodec codec;
+    Serializer<TextCodec>   ser(codec);
+    Deserializer<TextCodec> des(codec);
+
+    std::ostringstream sink;
+    ser.serialize(42, sink);
+    ser.serialize(std::string("dsl"), sink);
+
+    std::istringstream source(sink.str());
+    int n  = des.deserialize<int>(source);
+    std::string s = des.deserialize<std::string>(source);
+    std::cout << n << " " << s << "\n";   // 42 dsl
+
+    static_assert(SerializerBackend<TextCodec, int, std::ostream>);
+    static_assert(DeserializerBackend<TextCodec, int, std::istream>);
+}
+\end{verbatim}
+
+The two \texttt{static\_assert}s make the contracts explicit. If you later add
+a second output type -- say a \texttt{std::vector<std::byte>} -- just add a
+matching \texttt{serialize} overload; the adapter will pick it up with no
+changes to \texttt{dsl::Serializer}.
+
+\section{Connecting Codecs, IO, and BinaryStream}
+
+The halves compose. \texttt{BinaryStream} of \Cref{app:libdsl-visitors} is a
+buffered byte stream with regex-token reads and explicit byte order, and it
+knows how to move through an \texttt{IO<Backend>}:
+
+\begin{itemize}
+\item \texttt{BinaryStream::load(IO<Backend>\& input, limit = 64*1024*1024)}
+reads the transport in 4096-byte chunks until a zero \texttt{read} (EOF), and
+throws \texttt{std::length\_error} if the accumulated bytes exceed the limit.
+\item \texttt{BinaryStream::save(IO<Backend>\& output)} calls
+\texttt{output.write\_all} on the buffered bytes.
+\end{itemize}
+
+So a practical pipeline is: define an \texttt{IOBackend}, wrap it in
+\texttt{IO}, let \texttt{BinaryStream::load} buffer it, parse frames with
+\texttt{BinaryStream::next<Regex>()} and \texttt{read\_integer}, and use your
+\texttt{Serializer} codec for the typed fields. Note that a codec output such
+as \texttt{std::ostream} and a byte \texttt{IOBackend} output
+(\texttt{std::span<const std::byte>}) are different contracts; bridge them with
+a small backend that writes its \texttt{serialize} result into a
+\texttt{std::vector<std::byte>} if you want one object to serve both roles.
+
+\section{Error and Stream Handling}
+
+There is no error code in these abstractions. The policy is:
+
+\begin{itemize}
+\item Backends report progress with a byte count. \texttt{0} from \texttt{read}
+is end of input; \texttt{0} from \texttt{write} is "no progress".
+\item \texttt{IO::read} and \texttt{IO::write} reject impossible counts
+(larger than the span) with \texttt{std::runtime\_error}.
+\item \texttt{read\_exact} throws on early EOF; \texttt{write\_all} throws when
+a write cannot make progress. This prevents infinite loops on a stuck stream.
+\item \texttt{BinaryStream::load} throws \texttt{std::length\_error} when the
+input limit is exceeded, so untrusted transports cannot exhaust memory.
+\item Any other failure -- a malformed frame, a failed deserialisation, a
+closed descriptor -- is yours to detect in the backend and signal, typically by
+throwing. Catch \texttt{std::runtime\_error}, \texttt{std::length\_error}, or
+your own exception type at the I/O boundary.
+\end{itemize}
+
+\begin{tabular}{lll}
+\hline
+Concept / adapter & Required member & Returns \\
+\hline
+\texttt{SerializerBackend} & \texttt{serialize(const T\&, Output\&)} & user-defined \\
+\texttt{DeserializerBackend} & \texttt{deserialize<T>(Input\&)} & \texttt{T} \\
+\texttt{IOBackend} & \texttt{read(span)} / \texttt{write(span)} & byte counts \\
+\texttt{dsl::Serializer} & \texttt{serialize(value, output)} & forwards \\
+\texttt{dsl::Deserializer} & \texttt{deserialize<T>(input)} & forwards \\
+\texttt{dsl::IO} & \texttt{read/write/read\_exact/write\_all} & byte counts \\
+\hline
+\end{tabular}
+
+\section{Limits, Gotchas, and Troubleshooting}
+
+\begin{itemize}
+\item The adapters \texttt{Serializer}, \texttt{Deserializer}, and \texttt{IO}
+store a \texttt{Backend\&}. If the backend is a temporary, the reference
+dangles; keep the backend alive for the whole adapter lifetime.
+\item \texttt{DeserializerBackend} requires a \emph{template} member
+\texttt{deserialize<T>}. A non-template \texttt{deserialize(input)} will not
+satisfy it, and the concept check will fail at the \texttt{des.deserialize<T>}
+call.
+\item Short transfers are normal, not errors. If your \texttt{read} returns a
+positive count smaller than requested, that is fine; only zero signals EOF.
+Do not treat a short count as corruption.
+\item \texttt{read\_exact}/\texttt{write\_all} loop forever only if the backend
+keeps returning positive counts without ever consuming input; they guard zero
+progress but cannot detect a lying backend. Return honest counts.
+\item \texttt{seek}/\texttt{tell} are optional and SFINAE-constrained. Calling
+\texttt{io.seek} on a backend without \texttt{seek} is a compile error, not a
+runtime fallback.
+\item There is no built-in endianness conversion in \texttt{IO}; that lives in
+\texttt{BinaryStream::read\_integer}/\texttt{write\_integer}. Use the
+\texttt{ByteOrder} argument there for portable wire formats.
+\item A codec is trusted code. \texttt{deserialize<T>} should validate its
+input and throw on malformed data; nothing in the concept enforces that for
+you.
+\end{itemize}
+
+\section{Related Faculties}
+
+For the versioned S-expression bytecode that is a concrete alternative to a
+custom codec, see \Cref{app:libdsl-sexpr}. For \texttt{BinaryStream},
+\texttt{StaticRegex}, and byte-protocol validation built over \texttt{IO}, see
+\Cref{app:libdsl-visitors}. For the REPL and live-transport consumers of
+\texttt{IO<Backend>}, see \Cref{app:libdsl-cli} and
+\Cref{app:libdsl-script}. For where DSL abstractions of this kind fit in the
+wider language-design picture, see \Cref{ch:dsl-internal}.

@@ -1,0 +1,393 @@
+\section{Orientation: Three Front-End and Orchestration Faculties}
+
+This chapter covers three faculties that an application typically uses before
+and around the rest of LibDSL. \texttt{CombinatorParser} builds parsers from
+small functions and composes them with operators. \texttt{TaskPipeline} runs a
+chain of named tasks against shared state. The \texttt{Preprocessing} feature
+tag marks \texttt{dsl::Preprocessor}, a macro and conditional processor with a
+pluggable include resolver and optional scripting hooks.
+
+An important accuracy note: all three feature tags are \emph{empty marker
+mixins}. Attaching \texttt{CombinatorParser} or \texttt{TaskPipeline} to a
+\texttt{dsl::DSL<...>} adds no methods to the derived class. The usable API
+consists entirely of free functions and free types in namespace \texttt{dsl}:
+\texttt{dsl::parser}, \texttt{dsl::ParsecInput},
+\texttt{dsl::ExpectedResult}, \texttt{dsl::run\_parser} for parsing; and
+\texttt{dsl::Task}, \texttt{dsl::TaskState}, \texttt{dsl::TaskChain},
+\texttt{dsl::run} for pipelines. \texttt{dsl::Preprocessor} is likewise a free
+struct, not a member of your DSL. The header's top-of-file feature reference
+is a brief sketch; the definitions and their adjacent documentation in
+\texttt{LibDSL.hpp} are authoritative, and this chapter describes behaviour
+that compiles. Include \texttt{LibDSL.hpp} once (or your thin wrapper), compile
+as C++20, and there is nothing to link: the header already brings its own
+standard headers. The optional Lua hook is the one exception and is discussed
+at the end.
+
+These are user-facing handles: we describe what to call and what comes back.
+For byte-oriented recognition that complements the character parser here, see
+\texttt{StaticRegex} in \Cref{app:libdsl-visitors}; for the
+\texttt{Result<T,E>} value that tasks produce, see
+\Cref{app:libdsl-values}; and for the theory behind combinator parsing, see
+\Cref{ch:parser-combinators}.
+
+\section{The Parser Core}
+
+A parser is a thin wrapper around a function from a mutable input stream to a
+result. The three core types are:
+
+\begin{itemize}
+\item \texttt{dsl::ParsecInput} -- the input stream. It holds
+\texttt{std::string\_view source} and \texttt{std::size\_t pos}, with
+\texttt{peek()} (next character or \texttt{'\textbackslash 0'} at end),
+\texttt{eof()}, \texttt{consume()} (advance and return one character), and
+\texttt{get\_span(start)} (the slice consumed since \texttt{start}).
+\item \texttt{dsl::ExpectedResult<T>} -- the result of one parse. It has an
+\texttt{std::optional<T> value}, a \texttt{ParseError error}, a
+\texttt{value\_type} alias, an \texttt{operator bool} (true when a value is
+present), \texttt{operator*}, and a static
+\texttt{failure(pos, kind, expected)} factory.
+\item \texttt{dsl::Parser<T>} -- holds a
+\texttt{std::function<ExpectedResult<T>(ParsecInput\&)>} named \texttt{parse}
+and is callable with \texttt{p(input)}.
+\end{itemize}
+
+Failures carry a \texttt{dsl::ParseError} with \texttt{pos}, \texttt{kind}, and
+an \texttt{expected} vector of labels. \texttt{kind} is a
+\texttt{dsl::ParseFailureKind}: \texttt{Soft} (recoverable, choice may try
+another branch) or \texttt{Committed} (input was consumed, so backtracking
+should stop). \texttt{dsl::fail\_expected<T>(in, label, kind)} builds a failure
+with one expected label, and \texttt{dsl::merge\_error} folds two errors
+together, preferring the later position and merging \texttt{expected} labels.
+
+You create a parser with \texttt{dsl::parser(fn)}. The callable must take a
+\texttt{ParsecInput\&} and return an \texttt{ExpectedResult<T>}; \texttt{T} is
+deduced from the return type via its \texttt{value\_type} alias. Two ready-made
+primitive parsers are \texttt{dsl::ch(c)} (match one exact character) and
+\texttt{dsl::satisfy(pred, label)} (match one character satisfying a
+predicate), both already \texttt{labeled} so diagnostics name the token.
+
+\section{Combinators and Running a Parse}
+
+The operators are the point of the faculty:
+
+\begin{itemize}
+\item choice \texttt{a | b} -- tries \texttt{a}; on a \texttt{Soft} failure it
+restores the cursor and tries \texttt{b}. A \texttt{Committed} failure is
+returned immediately. Both operands must produce the same \texttt{T}.
+\item sequence \texttt{a \& b} -- runs \texttt{a} then \texttt{b} and returns a
+\texttt{std::pair<A, B>}. If \texttt{b} fails after input was consumed, the
+failure is upgraded to \texttt{Committed}.
+\item repetition \texttt{*p} -- runs \texttt{p} until it fails \texttt{Soft}
+(or succeeds without consuming input, which is an error) and returns a
+\texttt{std::vector<T>}.
+\item \texttt{dsl::optional(p)} -- returns a
+\texttt{Parser<std::optional<T>>} that never fails on a \texttt{Soft} failure.
+\item \texttt{dsl::try\_parse(p)} -- restores the cursor on failure and
+downgrades the failure to \texttt{Soft}, re-enabling backtracking.
+\item \texttt{dsl::labeled(p, expected)} -- replaces the \texttt{expected}
+labels on failure with a single friendly name.
+\end{itemize}
+
+\texttt{dsl::run\_parser(p, source)} runs \texttt{p} over the whole string and
+returns a \texttt{dsl::ParseOutcome<T>} with an \texttt{optional<T> value} and
+a \texttt{ParseError error}. It requires full consumption: if the parser
+succeeds but leaves trailing input, it returns a \texttt{Committed} failure
+expecting end-of-input. For loading source from disk there is
+\texttt{dsl::load\_parse\_input\_file(path)}, which returns a
+\texttt{Result<std::string, std::string>}. Semantic hooks are available via
+\texttt{dsl::parse\_with\_action(p, input, semantics, action)}, which passes a
+\texttt{dsl::ParserStage} carrying \texttt{begin}, \texttt{end}, and the
+matched \texttt{span}, and \texttt{dsl::production<Id>(fn)} registers a
+handler keyed by a compile-time string id.
+
+\begin{tabular}{lll}
+\hline
+Expression & Result type & Behaviour \\
+\hline
+\texttt{a | b} & \texttt{Parser<T>} & choice with backtracking on \texttt{Soft} \\
+\texttt{a \& b} & \texttt{Parser<pair<A,B>>} & sequence, both must succeed \\
+\texttt{*p} & \texttt{Parser<vector<T>>} & zero or more repetitions \\
+\texttt{optional(p)} & \texttt{Parser<optional<T>>} & never fails softly \\
+\texttt{try\_parse(p)} & \texttt{Parser<T>} & reset cursor, force \texttt{Soft} \\
+\texttt{labeled(p, s)} & \texttt{Parser<T>} & friendlier \texttt{expected} label \\
+\texttt{run\_parser(p, s)} & \texttt{ParseOutcome<T>} & full-input run \\
+\hline
+\end{tabular}
+
+\section{A First Worked Example: A Number List}
+
+This example builds a decimal-number parser from a low-level callable, then
+uses \texttt{\&}, \texttt{*}, \texttt{|}, \texttt{optional}, \texttt{ch}, and
+\texttt{run\_parser} to parse a comma-separated list. It also prints the
+\texttt{expected} label from a failed parse. It is complete C++20.
+
+\begin{verbatim}
+#include "LibDSL.hpp"
+#include <cctype>
+#include <iostream>
+#include <string>
+#include <utility>
+#include <vector>
+
+int main() {
+    using namespace dsl;
+
+    // A low-level parser using ParsecInput primitives directly.
+    Parser<int> number = parser([](ParsecInput& in) -> ExpectedResult<int> {
+        int value = 0, count = 0;
+        while (!in.eof() && std::isdigit((unsigned char)in.peek())) {
+            value = value * 10 + (in.consume() - '0');
+            ++count;
+        }
+        if (!count) return fail_expected<int>(in, "number");
+        return value;
+    });
+
+    auto comma  = ch(',');
+    auto tail   = *(comma & number);            // vector<pair<char,int>>
+    auto list   = number & tail;               // pair<int, vector<...>>
+
+    auto ok = run_parser(list, "10,20,30");
+    if (ok.value) {
+        std::cout << ok.value->first;          // 10
+        for (auto& [c, n] : ok.value->second) std::cout << " " << n;
+        std::cout << "\n";                    // 10 20 30
+    }
+
+    // Choice and optional: either a letter 'a' or 'b', possibly absent.
+    auto ab  = ch('a') | ch('b');
+    auto opt = optional(ab);                  // Parser<optional<char>>
+    std::cout << (run_parser(opt, "b").value->value_or('?')) << "\n"; // b
+    std::cout << (run_parser(opt, "").value->has_value() ? "x" : "-")
+              << "\n";                                                  // -
+
+    // A labelled failure reports a friendly expected token.
+    auto bad = run_parser(number, "oops");
+    if (!bad.value) {
+        std::cout << "at " << bad.error.pos << " expected ";
+        for (auto& e : bad.error.expected) std::cout << e << " ";
+        std::cout << "\n";                    // at 0 expected number
+    }
+}
+\end{verbatim}
+
+Note that \texttt{*} returns a vector and \texttt{\&} returns a pair, so the
+list result is a \texttt{pair<int, vector<pair<char,int>>>}. If you want a
+flat \texttt{vector<int>}, map the pair inside a small \texttt{parser} lambda.
+Also note that a trailing comma would make \texttt{comma} succeed and
+\texttt{number} fail after consuming input, which \texttt{\&} upgrades to
+\texttt{Committed}; repetition then propagates the failure. That is the
+backtracking discipline protecting you from silently accepting malformed
+input.
+
+\section{Task Pipelines}
+
+\texttt{dsl::Task} is a named unit of work. It has a \texttt{name}, a
+\texttt{run\_fn} (a \texttt{std::function<Result<std::string,
+std::string>(TaskState\&)>}), and a \texttt{run(state)} method that invokes
+it. \texttt{dsl::TaskState} holds shared state: a \texttt{results} map
+(\texttt{std::unordered\_map<std::string, Result<std::string, std::string>>})
+and a \texttt{suspended} flag. Tasks compose with \texttt{operator|} into a
+\texttt{dsl::TaskChain}, which stores a \texttt{tasks} vector and a
+\texttt{dsl::TaskPolicy} (\texttt{StopOnError} by default, or
+\texttt{ContinueOnError}).
+
+\texttt{dsl::run(state, chain)} executes tasks in order, storing each result
+in \texttt{state.results} under the task name. It returns the
+\texttt{TaskState\&} for chaining. With \texttt{StopOnError} it breaks on the
+first error \texttt{Result}; with \texttt{ContinueOnError} it proceeds. It also
+breaks when \texttt{state.suspended} becomes true.
+\texttt{dsl::suspend(state)} sets that flag from inside a task, and
+\texttt{dsl::upon(state, event, task)} runs a task only when an event callable
+returns true. This is a light orchestration layer, not a scheduler: there is
+no concurrency, no dependency graph, and no retry policy.
+
+\section{A Second Worked Example: A Staged Analysis Pipeline}
+
+Here three tasks share a \texttt{TaskState}. The second reads a value produced
+by the first, and a bad intermediate result stops the chain early.
+
+\begin{verbatim}
+#include "LibDSL.hpp"
+#include <iostream>
+#include <string>
+
+using StrResult = dsl::Result<std::string, std::string>;
+
+int main() {
+    using namespace dsl;
+
+    Task load{"load", [](TaskState&) -> StrResult {
+        return StrResult::from_ok("42");
+    }};
+    Task parse{"parse", [](TaskState& st) -> StrResult {
+        auto r = st.results.at("load");
+        if (!r.is_ok())
+            return StrResult::from_err("no input");
+        return StrResult::from_ok(r.unwrap_or("0"));
+    }};
+    Task report{"report", [](TaskState& st) -> StrResult {
+        auto r = st.results.at("parse");
+        return StrResult::from_ok("value=" + r.unwrap_or("?"));
+    }};
+
+    TaskChain chain = load | parse | report;
+    chain.policy = TaskPolicy::StopOnError;
+
+    TaskState st;
+    run(st, chain);
+    for (auto& [name, value] : st.results)
+        std::cout << name << " -> " << value.unwrap_or("<err>") << "\n";
+
+    // Conditional one-off task and cooperative suspension.
+    upon(st, [] { return true; }, Task{"extra", [](TaskState&) -> StrResult {
+        return StrResult::from_ok("done");
+    }});
+}
+\end{verbatim}
+
+Consult \Cref{app:libdsl-values} for the exact \texttt{Result<T,E>} surface;
+the example uses \texttt{from\_ok}, \texttt{from\_err}, \texttt{is\_ok}, and
+\texttt{unwrap\_or}, which are the methods tasks rely on most. Because every
+result is stored by name, a task can inspect earlier stages without private
+channels, which makes pipelines easy to log and test.
+
+\section{The Preprocessor}
+
+\texttt{dsl::Preprocessor} is a self-contained, C++-like macro processor. Its
+public fields are \texttt{macros} (a map of \texttt{dsl::PreprocessorMacro},
+each with \texttt{replacement}, \texttt{parameters}, and \texttt{function}), an
+\texttt{include} resolver \texttt{std::function<std::string(string\_view)>},
+a \texttt{script} callback \texttt{std::function<std::string(string\_view,
+string\_view)>}, and the bounds \texttt{max\_expansion\_depth = 100} and
+\texttt{max\_include\_depth = 32}. The methods are:
+
+\begin{itemize}
+\item \texttt{define(name, replacement)} -- register an object macro.
+\item \texttt{define\_function(name, parameters, replacement)} -- register a
+function-like macro with positional parameters.
+\item \texttt{expand(source)} -- perform macro expansion only, leaving
+directives untouched.
+\item \texttt{process(source, depth = 0)} -- run the full directive pipeline
+and return the transformed text.
+\end{itemize}
+
+The directive set, shown verbatim to keep the hash marks literal, is:
+
+\begin{verbatim}
+#define NAME replacement        #define F(a,b) replacement
+#undef NAME                     #include "path"   /   #include <path>
+#if / #ifdef / #ifndef  expr    #elif expr   #else   #endif
+#error message                  #lua code     /     #script LANG code
+\end{verbatim}
+
+Conditions accept integer constants (decimal and hex), \texttt{defined(NAME)},
+unary \texttt{!}, comparisons \texttt{== != <= >= < >}, \texttt{\&\&}, and
+\texttt{||}. Line comments \texttt{//}, block comments \texttt{/* */}, and
+backslash-newline line continuation are handled. There is no token pasting or
+stringification. \texttt{\#include} requires both a quoted or angle-bracket
+path and an \texttt{include} resolver; the resolver's text is recursively
+\texttt{process}ed, with depth bounded by \texttt{max\_include\_depth}.
+\texttt{\#error} throws \texttt{std::runtime\_error}, and unmapped or malformed
+directives throw \texttt{std::invalid\_argument}.
+
+\section{A Third Worked Example: Macros, Conditionals, and Includes}
+
+This program defines a macro, guards an include with a condition, and supplies
+an in-memory resolver. It then expands a standalone expression.
+
+\begin{verbatim}
+#include "LibDSL.hpp"
+#include <iostream>
+#include <string>
+#include <string_view>
+
+int main() {
+    using namespace dsl;
+    Preprocessor pp;
+
+    // #include resolves through a user-supplied callback.
+    pp.include = [](std::string_view path) -> std::string {
+        if (path == "defs.h")
+            return "#define ANSWER 42\nint x = ANSWER;\n";
+        return "";
+    };
+
+    std::string src =
+        "#define N 2\n"
+        "#if defined(N) && N > 1\n"
+        "#include \"defs.h\"\n"
+        "#endif\n"
+        "#undef N\n";
+
+    std::cout << pp.process(src) << "\n";
+    // int x = 42;   (from the included, expanded file)
+
+    pp.define_function("TWICE", {"x"}, "((x) + (x))");
+    std::cout << pp.expand("int y = TWICE(3);") << "\n";
+    // int y = ((3) + (3));
+}
+\end{verbatim}
+
+Function-like macros substitute their argument text positionally; the example
+shows \texttt{TWICE(3)} expanding to \texttt{((3) + (3))}. Nested macros and
+self-reference are guarded by \texttt{max\_expansion\_depth}, and
+\texttt{expand} is the right tool when you want substitution without running
+directives.
+
+\section{Optional Lua and Script Hooks}
+
+The \texttt{\#lua} and \texttt{\#script} directives route through the
+\texttt{script} callback, which receives a language string and the directive
+body and must return replacement text. Without a callback, these directives
+throw \texttt{std::invalid\_argument}. If you compile with
+\texttt{LIBDSL\_ENABLE\_LUA} defined and link a Lua library, LibDSL provides
+\texttt{dsl::lua\_script\_hook(lua\_State*)}, which returns a ready-made
+callback: each directive is loaded with \texttt{luaL\_loadbuffer} and called,
+and must return a string. The caller owns the Lua state. This hook is the one
+place in this chapter where an external dependency and link step are
+introduced; it is off by default. The same scripting theme reappears in the
+live-transport protocol of \Cref{app:libdsl-script}.
+
+\section{Limits, Gotchas, and Troubleshooting}
+
+\begin{itemize}
+\item \texttt{run\_parser} demands full input consumption. A "successful"
+parse that stops early is reported as a \texttt{Committed} failure expecting
+end-of-input, not as a value.
+\item Choice backs up only on \texttt{Soft} failures. Once a sequence consumes
+input and then fails, \texttt{\&} marks the failure \texttt{Committed}. Wrap a
+branch in \texttt{try\_parse} if you deliberately want to backtrack it.
+\item \texttt{*p} throws via a \texttt{Committed} failure if \texttt{p}
+succeeds without consuming input; repetition that cannot advance would loop
+forever, so make sure each repetition consumes something.
+\item \texttt{TaskPipeline} has no concurrency or dependency resolution; tasks
+run strictly in the order composed by \texttt{|}. Use \texttt{upon} for
+event-gated work and \texttt{suspend} for cooperative early exit.
+\item Every task result is a \texttt{Result<std::string, std::string>}. If a
+stage should carry structured data, encode it into the string; see
+\Cref{app:libdsl-values} for the result API.
+\item The preprocessor has no token pasting, no stringification, and a fixed
+condition grammar. \texttt{process} throws on unmatched conditionals,
+\texttt{\#error}, duplicate \texttt{\#else}, and unknown directives; wrap
+untrusted templates in a \texttt{try/catch}.
+\item \texttt{\#include} needs both a quoted/angle path and an \texttt{include}
+resolver. Keep \texttt{max\_include\_depth} bounded to avoid runaway recursion
+through cyclic includes.
+\item \texttt{\#lua}/\texttt{\#script} require a \texttt{script} callback, and
+\texttt{lua\_script\_hook} requires \texttt{LIBDSL\_ENABLE\_LUA} plus a linked
+Lua library. Without them, those directives throw.
+\end{itemize}
+
+\section{Related Faculties}
+
+For byte-level regexes and buffered binary I/O that complement the character
+parser, see \Cref{app:libdsl-visitors}. For \texttt{Result<T,E>} used by task
+stages, see \Cref{app:libdsl-values}. For the S-expression reader that parses
+the rule and grammar files these front ends often feed, see
+\Cref{app:libdsl-sexpr}, and for explicit context-free grammars see
+\Cref{app:libdsl-grammars}. For the live scripting protocol and its
+\texttt{LIBDSL\_LIVE\_POSIX} gate, see \Cref{app:libdsl-script}. For the
+theoretical background of combinator parsing, see
+\Cref{ch:parser-combinators}; for the place of embedded DSLs in language
+tooling, see \Cref{ch:dsl-internal}.

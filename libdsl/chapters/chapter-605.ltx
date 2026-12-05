@@ -1,0 +1,359 @@
+% chapter-605.ltx -- Values, Errors, and Deferred Computation
+% Appendix AD. Lazy, Maybe/Monadic, Result<T,E>, memoize; combining them.
+
+\section{Four Standalone Value Helpers}
+
+Not every faculty in LibDSL is about syntax or dispatch. Four helpers deal
+with ordinary values: a computation you want to postpone, a value that may be
+absent, an operation that may fail with a reason, and an expensive pure
+function whose result you want to cache. They are
+\verb|dsl::Lazy<T>|, \verb|dsl::Maybe<T>|, \verb|dsl::Result<T,E>|, and
+\verb|dsl::memoize|. All four are free entities in namespace \verb|dsl|.
+
+This is worth emphasising at the outset, because it is the single most useful
+fact about them: they are always available the moment you include
+\verb|LibDSL.hpp|, and they do \emph{not} require you to declare a
+\verb|dsl::DSL| object or list a feature tag. The tags \verb|dsl::LazyFeature|,
+\verb|dsl::Monadic|, \verb|dsl::ResultFeature|, and \verb|dsl::Memoization|
+from the catalogue in \Cref{app:libdsl-mixins} merely record that a DSL draws
+on these faculties; the handles themselves live in namespace \verb|dsl| and
+work with or without such a type. If you only need an optional value, writing
+\verb|dsl::Maybe<int> m(5);| is the whole story -- reaching for a CRTP base
+class to use it is unnecessary ceremony. \Cref{app:libdsl-intro} calls this the
+standalone layer; this chapter is its value-oriented core.
+
+\begin{center}
+\begin{tabular}{lp{0.34\linewidth}p{0.38\linewidth}}
+\hline
+Helper & What it models & Reach for it when \\
+\hline
+\texttt{dsl::Lazy<T>} & One deferred computation, evaluated at most once &
+An expensive value you may never need \\
+\texttt{dsl::Maybe<T>} & An optional value & A value may be absent; you want
+to chain transforms \\
+\texttt{dsl::Result<T,E>} & Success or a typed error & Failure carries a
+reason or payload \\
+\texttt{dsl::memoize<Key,Val>} & A cached pure function & You call the same
+function repeatedly with the same key \\
+\hline
+\end{tabular}
+\end{center}
+
+The rest of this chapter takes each in turn, shows its public API, gives a
+complete C++20 example, and closes with a note on combining them and on the
+limits of each.
+
+\section{Lazy: Deferred Single Computation}
+
+\verb|dsl::Lazy<T>| stores a producer callable and runs it only on the first
+call to \verb|get()| (or its alias \verb|force()|). The result is cached, so
+every later read returns the same stored value without recomputing. It models
+\emph{one} deferred value, not a lazy expression tree; for the latter see the
+expression-template faculty in \Cref{app:libdsl-expr}. The producer is a
+\verb|std::function<T()>| -- that is, any callable returning a \verb|T|.
+
+\begin{center}
+\begin{tabular}{lp{0.62\linewidth}}
+\hline
+Handle & Behaviour \\
+\hline
+\texttt{dsl::Lazy<T> v(producer)} & Wrap a callable returning \texttt{T} \\
+\texttt{v.get()} / \texttt{v.force()} & Compute on first call, then return the
+cached \texttt{T\&} \\
+\texttt{v.is\_computed()} & True once the producer has run \\
+\hline
+\end{tabular}
+\end{center}
+
+Use it for configuration that is costly to load, for a value that is only
+needed on a rare code path, or to move an unavoidable initialisation out of a
+constructor. Because the result is cached by reference, keep the
+\verb|Lazy| object alive for as long as you hold references returned by
+\verb|get()|.
+
+\section{Maybe and the Monadic Combinators}
+
+\verb|dsl::Maybe<T>| is an optional-like wrapper with fluent chaining. You can
+construct it empty (default), from a value \verb|Maybe(T)|, or from a
+\verb|std::optional<T>|. Its methods let you transform, filter, and chain
+without writing a chain of \verb|if (opt)| checks; if the value is absent,
+every step short-circuits to an empty \verb|Maybe|.
+
+\begin{center}
+\begin{tabular}{lp{0.62\linewidth}}
+\hline
+Handle & Behaviour \\
+\hline
+\texttt{.map(fn)} & Apply \texttt{fn} if present, wrap result in a new
+\texttt{Maybe} \\
+\texttt{.flat\_map(fn)} & Apply \texttt{fn} returning a \texttt{Maybe},
+flatten one level \\
+\texttt{.filter(pred)} & Keep the value only if \texttt{pred} passes \\
+\texttt{.or\_else(fallback)} & Return the value, or \texttt{fallback} if empty \\
+\texttt{.has\_value()} / \texttt{.as\_optional()} & Inspect / recover the
+underlying optional \\
+\hline
+\end{tabular}
+\end{center}
+
+The same four operations are also provided as free functions that work on a
+plain \verb|std::optional|: \verb|dsl::map(opt, fn)|,
+\verb|dsl::flat_map(opt, fn)|, \verb|dsl::filter(opt, pred)|, and
+\verb|dsl::or_else(opt, fallback)|. This is handy when your data already lives
+in a \verb|std::optional| and you would rather not wrap it. The monadic laws
+(identity and associativity) hold when your mapping functions are pure and
+side-effect free, so keep them that way.
+
+The first worked example puts \verb|Lazy| and \verb|Maybe| together and
+demonstrates both the member chain and the free combinators.
+
+\begin{verbatim}
+#include "LibDSL.hpp"
+#include <optional>
+#include <string>
+#include <iostream>
+
+int main() {
+    // (1) Lazy: defer a costly load; computed once, then cached.
+    dsl::Lazy<std::string> config([]{
+        std::cout << "(loading)\n";
+        return std::string("port=8080");
+    });
+    std::cout << std::boolalpha << "computed? " << config.is_computed() << "\n";
+    std::string a = config.get();       // prints (loading)
+    std::string b = config.force();     // cached: prints nothing
+    std::cout << a << " same=" << (a == b) << "\n";
+
+    // (2) Maybe: fluent optional chain.
+    dsl::Maybe<int> m(5);
+    int out = m.map([](int x){ return x * 2; })              // 10
+               .filter([](int x){ return x > 8; })           // keep
+               .flat_map([](int x){ return dsl::Maybe<int>{x + 1}; }) // 11
+               .or_else(0);
+    std::cout << "out=" << out << "\n";                      // 11
+
+    // An empty Maybe short-circuits every step.
+    dsl::Maybe<int> empty;
+    std::cout << "empty="
+              << empty.map([](int x){ return x * 2; }).or_else(-1) << "\n";
+
+    // (3) Free combinators work directly on std::optional.
+    std::optional<int> opt = 3;
+    auto doubled = dsl::map(opt, [](int x){ return x * 10; });
+    std::cout << "doubled=" << doubled.value_or(-1) << "\n"; // 30
+}
+\end{verbatim}
+
+The \verb|config| object prints \verb|(loading)| exactly once: the first
+\verb|get()| runs the producer, and the subsequent \verb|force()| returns the
+cached string. The \verb|Maybe| chain turns \verb|5| into \verb|10| via
+\verb|map|, keeps it because \verb|10 > 8|, lifts it to \verb|11| via
+\verb|flat_map|, and unpacks it with \verb|or_else|. On the empty
+\verb|Maybe| the \verb|map| is skipped and \verb|or_else(-1)| yields
+\verb|-1|.
+
+\section{Result: Success or a Typed Error}
+
+Where \verb|Maybe| says "a value may be absent", \verb|dsl::Result<T,E>| says
+"an operation either succeeds with a \verb|T| or fails with a reason of type
+\verb|E|". It is backed by a \verb|std::variant<T,E>|. Construct success with
+the static factory \verb|from_ok(T)| and failure with \verb|from_err(E)|; the
+plain constructors \verb|Result(T)| and \verb|Result(E)| also exist (the
+\verb|Result(E)| one is disabled when \verb|T| and \verb|E| are the same type,
+to avoid ambiguity -- use \verb|from_err| in that case).
+
+\begin{center}
+\begin{tabular}{lp{0.62\linewidth}}
+\hline
+Handle & Behaviour \\
+\hline
+\texttt{Result<T,E>::from\_ok(v)} / \texttt{from\_err(e)} & Build a success /
+failure \\
+\texttt{.is\_ok()} / \texttt{.is\_err()} & Inspect the active branch \\
+\texttt{.unwrap()} / \texttt{.unwrap\_err()} & Get the value / error; throws
+if the wrong branch is active \\
+\texttt{.unwrap\_or(fallback)} & Value, or \texttt{fallback} on failure \\
+\texttt{.map(fn)} & Transform the success value, keep \texttt{E} \\
+\texttt{.and\_then(fn)} & Chain another \texttt{Result}-returning operation \\
+\texttt{.map\_err(fn)} & Transform the error payload, changing its type \\
+\hline
+\end{tabular}
+\end{center}
+
+The second worked example parses a small integer, mapping and chaining the
+success path and inspecting a failure. Note that \verb|map| preserves the error
+type \verb|E|, whereas \verb|map_err| changes it.
+
+\begin{verbatim}
+#include "LibDSL.hpp"
+#include <string>
+#include <iostream>
+
+using Parse = dsl::Result<int, std::string>;
+
+Parse parse_int(const std::string& s) {
+    if (s.empty()) return Parse::from_err(std::string("empty input"));
+    int v = 0;
+    for (char c : s) {
+        if (c < '0' || c > '9')
+            return Parse::from_err(std::string("bad digit"));
+        v = v * 10 + (c - '0');
+    }
+    return Parse::from_ok(v);
+}
+
+int main() {
+    auto good = parse_int("42")
+        .map([](int x){ return x + 1; })                    // Ok(43)
+        .and_then([](int x){ return Parse::from_ok(x * 2); }); // Ok(86)
+    std::cout << "good=" << good.unwrap() << "\n";          // 86
+
+    auto bad = parse_int("4x");
+    std::cout << std::boolalpha << "is_err=" << bad.is_err()
+              << " value=" << bad.unwrap_or(0) << "\n";     // true, 0
+
+    // map_err changes the error type; unwrap_or still needs a T fallback.
+    auto relabelled = bad.map_err([](const std::string& e){
+        return e.size(); });
+    std::cout << "code=" << relabelled.unwrap_or(-1) << "\n"; // -1
+}
+\end{verbatim}
+
+\verb|parse_int("42")| succeeds; \verb|map| adds one and \verb|and_then|
+doubles, so \verb|good.unwrap()| is \verb|86|. \verb|parse_int("4x")| fails on
+the bad digit; \verb|is_err()| is true and \verb|unwrap_or(0)| returns the
+fallback \verb|0|. Calling \verb|unwrap()| on that failure would throw a
+\verb|std::runtime_error|, so prefer the \verb|is_*| predicates or
+\verb|unwrap_or| at a boundary where failure is expected. \verb|map_err|
+converts the string error into a size code; the result is still a failure, so
+\verb|unwrap_or(-1)| yields \verb|-1|.
+
+\section{Memoisation}
+
+\verb|dsl::memoize<Key, Value>(fn)| wraps a callable in a cache keyed by its
+first argument. You supply the key and value types explicitly as template
+arguments; the callable must be compatible with \verb|Value(const Key&)|. The
+returned object is itself callable, and repeated calls with the same key return
+the cached value without recomputing. Keys are stored in a
+\verb|std::unordered_map|, so the key type must be hashable by
+\verb|std::hash<Key>|.
+
+\begin{verbatim}
+#include "LibDSL.hpp"
+#include <iostream>
+
+int main() {
+    // <Key, Value> are explicit template arguments.
+    auto square = dsl::memoize<int, int>([](int x){
+        std::cout << "(compute " << x << ") ";
+        return x * x;
+    });
+
+    std::cout << square(12) << " "     // computes 144
+              << square(12) << " "     // cached: no compute
+              << square(5)  << "\n";   // computes 25
+
+    square.clear_cache();              // forget all cached entries
+    std::cout << square(12) << "\n";   // computes again
+}
+\end{verbatim}
+
+The side-effecting print is there only to make caching visible: the second
+\verb|square(12)| does not re-run the lambda. In real use, memoize is intended
+for \emph{pure} functions -- if your function has side effects or reads mutable
+state, caching will suppress them for repeated keys, which is almost never what
+you want. The returned object exposes \verb|clear_cache()| to drop all entries
+when the underlying computation changes. The \verb|dsl::Memoization| feature
+tag from \Cref{app:libdsl-mixins} is a related marker; the free function
+\verb|dsl::memoize| is the handle you actually call.
+
+\section{Combining the Helpers}
+
+The four helpers compose because they are ordinary C++ types and functions. A
+common pattern is to defer an optional result, or to map a \verb|Result|
+through a \verb|Maybe|, or to memoise a step that returns a \verb|Result|. The
+example below defers a \verb|Maybe| and then runs a monadic chain on it.
+
+\begin{verbatim}
+#include "LibDSL.hpp"
+#include <iostream>
+
+int main() {
+    // A deferred optional value, evaluated only on first get().
+    dsl::Lazy<dsl::Maybe<int>> lazy([]{
+        return dsl::Maybe<int>(8);
+    });
+    int out = lazy.get()
+                  .map([](int x){ return x + 1; })   // 9
+                  .or_else(0);
+    std::cout << "out=" << out << "\n";              // 9
+
+    // A memoised computation whose value flows into a Result.
+    auto scaled = dsl::memoize<int, int>([](int x){ return x * 3; });
+    auto r = dsl::Result<int, std::string>::from_ok(scaled(4))
+                .map([](int x){ return x + 2; });
+    std::cout << "r=" << r.unwrap() << "\n";         // 14
+}
+\end{verbatim}
+
+Both lines are plain member calls; there is no special glue. This is the
+practical payoff of keeping the helpers free and value-oriented: you can put a
+\verb|Lazy| around a \verb|Maybe|, feed a memoised result into a
+\verb|Result|, and chain a pipeline from \Cref{app:libdsl-pipeline} onto any of
+them, using the same C++ composition you already know.
+
+\section{When to Use Each}
+
+The four are easy to tell apart if you ask what question you are answering:
+
+\begin{center}
+\begin{tabular}{lp{0.55\linewidth}}
+\hline
+Question & Helper \\
+\hline
+"Do I even need to compute this?" & \texttt{dsl::Lazy<T>} \\
+"Is there a value at all?" & \texttt{dsl::Maybe<T>} \\
+"Did it work, and if not, why?" & \texttt{dsl::Result<T,E>} \\
+"Have I already computed this for this input?" & \texttt{dsl::memoize} \\
+\hline
+\end{tabular}
+\end{center}
+
+A rough decision: use \verb|Maybe| for absence, \verb|Result| when failure
+carries information a caller must handle, and \verb|Lazy| when the cost is in
+\emph{producing} the value rather than in its presence. Reach for
+\verb|memoize| only when the function is pure and the same keys recur; a cache
+that never sees a repeated key is pure overhead. If a fallible step also needs
+to be chained with a transformation pipeline, prefer \verb|Result::and_then|
+over \verb|dsl::pipe|, as noted in \Cref{app:libdsl-pipeline}.
+
+\subsection{Limits and Gotchas}
+
+\begin{itemize}
+\item \textbf{Always available, no DSL required.} All four helpers are free
+entities in namespace \verb|dsl|; mixin selection is irrelevant to them.
+\item \textbf{\texttt{Lazy} is one-shot and not thread-safe.} It caches the
+first result and does not synchronise concurrent \verb|get()| calls. Share it
+across threads only with your own locking.
+\item \textbf{\texttt{unwrap()} / \texttt{unwrap\_err()} throw.}
+\verb|unwrap()| on an Err and \verb|unwrap_err()| on an Ok both throw a
+\verb|std::runtime_error|. Use \verb|is_ok()|/\verb|is_err()| or
+\verb|unwrap_or| at failure boundaries.
+\item \textbf{\texttt{Result<T,E>} with \texttt{T == E}.} The error
+constructor \verb|Result(E)| is disabled in that case; use
+\verb|Result<T,E>::from_err(e)| instead.
+\item \textbf{\texttt{map} keeps \texttt{E}, \texttt{map\_err} changes it.}
+\verb|Result::map| transforms only the success value; \verb|map_err|
+transforms only the error payload and changes its type.
+\item \textbf{\texttt{memoize} needs a hashable key and a pure function.}
+Keys go into a \verb|std::unordered_map<Key, Value>|; the cache is not
+thread-safe, and side effects in the wrapped callable will be suppressed for
+cached keys. \verb|clear_cache()| drops all entries.
+\item \textbf{Keep \texttt{Lazy} alive while holding references.}
+\verb|get()| returns a reference into the lazy object's cached storage; do not
+let the object die while that reference is in use.
+\end{itemize}
+
+With values, errors, and deferred computation covered, the following chapters
+turn back to language structure: value-type ASTs in \Cref{app:libdsl-ast} and
+rewrite rules in \Cref{app:libdsl-rewrite}.

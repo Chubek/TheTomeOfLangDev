@@ -1,0 +1,422 @@
+\section{Orientation: Grammars, Graphs, Terms, and Reduction}
+
+This chapter gathers four related standalone faculties. \texttt{ContextFreeGrammar}
+provides explicit context-free grammars with Earley-style recognition and AST
+construction. \texttt{Graphs} offers a directed multigraph with DOT export and
+graph algorithms. \texttt{Terms} gives first-order terms, matching, and
+unification. \texttt{TermRewriting} and \texttt{GraphReduction} provide bounded
+tree and shared-term-graph reduction. As in \Cref{app:libdsl-intro}, all of
+these are empty-marker feature tags: attaching them to a
+\texttt{dsl::DSL<...>} adds no methods, and the real API is a set of free types
+and functions in namespace \texttt{dsl}. Include \texttt{LibDSL.hpp} once (or
+your thin wrapper header), compile as C++20, and there is nothing to link.
+
+These faculties are the applied counterparts of material developed in the
+book: explicit grammars and chart recognition relate to \Cref{ch:cfg} and
+\Cref{ch:glr-gll}, while equality-based rewriting and e-graphs relate to
+\Cref{ch:equality-saturation}. S-expressions are the shared interchange
+notation (see \Cref{app:libdsl-sexpr}), and the MuLL runtime of
+\Cref{app:libdsl-mull} reuses shared-term graph reduction with rules from the
+\path{rwbank/} rewrite banks. We describe what to call and what comes back;
+we do not describe internal implementation.
+
+\section{Explicit Context-Free Grammars}
+
+\texttt{dsl::CFG} holds a start symbol and a vector of productions. Three small
+types support it:
+
+\begin{itemize}
+\item \texttt{dsl::CFGSymbol} -- one grammar symbol, either a
+\emph{terminal} or a \emph{nonterminal}. Build one with
+\texttt{CFGSymbol::token(text)} or \texttt{CFGSymbol::nonterminal(name)}.
+\item \texttt{dsl::CFGRule} -- a production with a \texttt{lhs} string and a
+\texttt{rhs} vector of \texttt{CFGSymbol}. You normally create rules through
+\texttt{CFG::add(lhs, rhs)} rather than by hand.
+\item \texttt{dsl::CFGParseResult} -- the outcome of a parse. It has an
+\texttt{std::optional<ASTNode> tree}, a \texttt{position} (how far the parse
+got), an \texttt{expected} vector of token names, and an \texttt{ok()} method.
+\end{itemize}
+
+\texttt{CFG} exposes \texttt{start} (a \texttt{std::string}), the
+\texttt{productions} vector, \texttt{add(lhs, rhs)}, \texttt{validate()} (which
+checks that every referenced nonterminal and the start symbol are defined),
+and \texttt{parse(tokens)}.
+
+Crucially, grammar terminals are \emph{tokens, not characters}. The user's
+lexer chooses the token syntax; \texttt{parse} takes a
+\texttt{std::vector<std::string>} of already-lexed token strings and matches
+terminals by exact string equality. The recogniser is an Earley-style chart
+parser: it handles epsilon productions, left recursion, and unordered
+alternatives. For ambiguous grammars it returns the first discovered
+derivation, not a parse forest. On failure, \texttt{position} and
+\texttt{expected} tell you where parsing stopped and which tokens could have
+continued it. The resulting tree is an \texttt{ASTNode} from
+\Cref{app:libdsl-ast}: inner nodes are tagged with the production's left-hand
+side, and consumed terminals become leaves tagged \texttt{token} carrying the
+token text.
+
+\section{A First Worked Example: A Left-Recursive Expression Grammar}
+
+The following program builds a small arithmetic grammar, recognises a token
+stream, and prints the resulting AST. The grammar uses direct left recursion
+(\texttt{Expr -> Expr "+" Term}), which the chart parser handles. It is
+complete C++20.
+
+\begin{verbatim}
+#include "LibDSL.hpp"
+#include <iostream>
+#include <string>
+#include <vector>
+
+int main() {
+    using namespace dsl;
+
+    CFG grammar;
+    grammar.start = "Expr";
+
+    // Expr -> Expr "+" Term | Term ;  Term -> "num"
+    grammar.add("Expr", { CFGSymbol::nonterminal("Expr"),
+                          CFGSymbol::token("+"),
+                          CFGSymbol::nonterminal("Term") });
+    grammar.add("Expr", { CFGSymbol::nonterminal("Term") });
+    grammar.add("Term", { CFGSymbol::token("num") });
+
+    grammar.validate();
+
+    auto result = grammar.parse({ "num", "+", "num" });
+    if (result.ok()) {
+        std::cout << result.tree->dump() << "\n";
+        // (Expr (Expr (Term (token num))) (token +) (Term (token num)))
+    } else {
+        std::cout << "failed at " << result.position << ", expected: ";
+        for (auto& e : result.expected) std::cout << e << " ";
+        std::cout << "\n";
+    }
+}
+\end{verbatim}
+
+Because terminals are tokens, the input is the three strings
+\texttt{"num"}, \texttt{"+"}, \texttt{"num"}. A character-level lexer would
+produce those tokens first; see \Cref{app:libdsl-parsing} for combinator-based
+lexing and \Cref{app:libdsl-visitors} for byte-level scanning.
+
+\section{Building Grammars From Types or S-Expressions}
+
+Two conveniences let you declare a grammar without writing a parser loop. For
+compile-time construction there are the templates \texttt{dsl::CFGTerminal<Text>},
+\texttt{dsl::CFGNonterminal<Name>}, and
+\texttt{dsl::CFGProduction<LHS, Symbols...>}, plus
+\texttt{dsl::make\_cfg<Start>(productions...)}. Each terminal or nonterminal
+type offers a static \texttt{symbol()}, and each production type offers a
+static \texttt{rule()}; \texttt{make\_cfg} assembles them and calls
+\texttt{validate()} for you.
+
+For runtime or data-driven construction, \texttt{dsl::sexpr\_grammar} reads a
+grammar from an S-expression (or a \texttt{std::string\_view} that is parsed
+first). The wire format is shown verbatim:
+
+\begin{verbatim}
+(grammar
+  (start Expr)
+  (rule Expr (Expr "+" Term) (Term))
+  (rule Term ("num")))
+\end{verbatim}
+
+Quoted atoms are terminals, unquoted atoms are nonterminals, and an empty list
+\texttt{()} is the epsilon alternative. This is the same S-expression reader
+described in \Cref{app:libdsl-sexpr}, so grammar files can live alongside
+rewrite-rule files and be parsed with \texttt{parse\_sexpr}. The next worked
+example shows both construction paths recognising the same token stream.
+
+\begin{verbatim}
+#include "LibDSL.hpp"
+#include <iostream>
+
+int main() {
+    using namespace dsl;
+
+    auto g1 = make_cfg<"Expr">(
+        CFGProduction<"Expr", CFGNonterminal<"Expr">, CFGTerminal<"+">,
+                      CFGNonterminal<"Term">>{},
+        CFGProduction<"Expr", CFGNonterminal<"Term">>{},
+        CFGProduction<"Term", CFGTerminal<"num">>{});
+
+    auto g2 = sexpr_grammar(
+        "(grammar (start Expr)"
+        " (rule Expr (Expr \"+\" Term) (Term))"
+        " (rule Term (\"num\")))");
+
+    std::cout << "make_cfg       ok=" << g1.parse({"num","+","num"}).ok() << "\n";
+    auto r2 = g2.parse({ "num", "+", "num" });
+    std::cout << "sexpr_grammar  ok=" << r2.ok() << "\n";
+    if (r2.ok()) std::cout << r2.tree->dump() << "\n";
+}
+\end{verbatim}
+
+\section{The Budgeted Earley Chart and the Language Front End}
+
+A note on naming is important for accuracy. There is \emph{no} public type
+called \texttt{dsl::Earley}. The reusable, user-facing recognition handle is
+\texttt{CFG::parse} above, which is LibDSL's Earley-style chart parser and AST
+builder. The documentation sometimes refers to this as "\texttt{dsl::Earley}
+recognition"; strictly, the library does ship a dedicated Earley chart
+\emph{class}, but it lives in an internal detail namespace:
+\texttt{dsl::live::syntax\_detail::Earley}, together with
+\texttt{dsl::live::syntax\_detail::GrammarIndex}.
+
+That lower-level engine backs the live syntax-analysis front end used by the
+language synthesizer and REPL (see \Cref{app:libdsl-cli}). It works with
+\texttt{dsl::live::SyntaxGrammar} (a start symbol and
+\texttt{std::vector<dsl::live::SyntaxProduction>}), typed
+\texttt{SyntaxSymbol}s (\texttt{nonterminal}, \texttt{literal},
+\texttt{category}), and a stream of \texttt{dsl::live::Token}s. A
+\texttt{GrammarIndex} pre-indexes productions by left-hand side and prunes
+never-completable alternatives. The \texttt{Earley} chart is constructed from
+a \texttt{GrammarIndex}, a \texttt{syntax\_detail::Budget}, and a token count;
+its public methods are \texttt{close}, \texttt{scan}, \texttt{skip},
+\texttt{accepted}, \texttt{expected}, \texttt{partial}, and \texttt{build}
+(the last fills a \texttt{CursorAnalysis} with a compact derivation tree and
+cursor diagnostics). All of it is bounded by
+\texttt{dsl::live::SyntaxLimits} (byte, token, rule, state, work, and
+suggestion budgets) and can be cancelled through a \texttt{std::stop\_token}.
+
+Because these are detail-namespace types driven by the front-end
+\texttt{analyze} pipeline, application code normally reaches Earley
+recognition through \texttt{CFG::parse} (or the synthesizer's higher-level
+entry points) rather than constructing a \texttt{GrammarIndex} and
+\texttt{Earley} chart by hand. The bounded, chart-based design is the same
+family as the generalised parsing discussed in \Cref{ch:glr-gll}.
+
+\section{Directed Multigraphs and DOT Output}
+
+\texttt{dsl::DirectedGraph<NodeValue, EdgeValue>} defaults both template
+parameters to \texttt{std::string}. \texttt{dsl::GraphNodeId} and
+\texttt{dsl::GraphEdgeId} are aliases for \texttt{std::size\_t}. An edge is a
+struct \texttt{Edge\{source, target, value\}}; because the graph is a
+\emph{multigraph}, several edges may share the same source and target. The
+public surface is:
+
+\begin{itemize}
+\item Building and editing: \texttt{add\_node(value)},
+\texttt{add\_edge(source, target, value)}, \texttt{set\_value},
+\texttt{value(id)}, \texttt{edge(id)}, \texttt{remove\_edge},
+\texttt{remove\_node}, \texttt{redirect(from, to)}, \texttt{contains}.
+\item Structure queries: \texttt{nodes()}, \texttt{edges()},
+\texttt{node\_count()}, \texttt{edge\_count()}, \texttt{incoming(id)},
+\texttt{outgoing(id)}, \texttt{successors(id)}, \texttt{predecessors(id)}.
+\item Algorithms: \texttt{breadth\_first(root)}, \texttt{depth\_first(root,
+postorder)}, \texttt{topological\_sort()} (throws on a cycle),
+\texttt{shortest\_path(source, target)} (an optional path),
+\texttt{strongly\_connected\_components()}.
+\item Export: \texttt{to\_dot(node\_label, edge\_label, name)} and
+\texttt{to\_dot(name)}, plus the free helper \texttt{dot\_quote(text)}.
+\end{itemize}
+
+The two-argument \texttt{to\_dot} streams each value with
+\texttt{operator<<}, so it works out of the box for graphs whose labels are
+\texttt{std::string} or numbers. The three-argument overload accepts custom
+node and edge label callables. \texttt{dot\_quote} escapes quotes, backslashes,
+newlines, and control characters; it throws on unsupported control bytes.
+Output is a standard Graphviz \texttt{digraph}.
+
+\begin{tabular}{lll}
+\hline
+Algorithm & Returns & Notable behaviour \\
+\hline
+\texttt{breadth\_first(root)} & node id vector & level order, seen-set dedup \\
+\texttt{depth\_first(root, postorder)} & node id vector & optional postorder flag \\
+\texttt{topological\_sort()} & node id vector & throws \texttt{invalid\_argument} on a cycle \\
+\texttt{shortest\_path(s, t)} & optional path & unweighted, via BFS parents \\
+\texttt{strongly\_connected\_components()} & vector of id vectors & Tarjan-style \\
+\texttt{to\_dot(...)} & \texttt{std::string} & Graphviz \texttt{digraph} text \\
+\hline
+\end{tabular}
+
+\section{First-Order Terms and Unification}
+
+\texttt{dsl::Term} is a first-order term: a \texttt{symbol}, a
+\texttt{std::vector<Term> arguments}, and an \texttt{is\_variable} flag. Build
+one with \texttt{Term::variable(name)} or
+\texttt{Term::function(symbol, arguments)}; a zero-argument function is a
+constant. Its members include \texttt{validate()}, \texttt{variables()} (a set
+of names), \texttt{ground()}, \texttt{size()}, \texttt{at(position)},
+\texttt{replaced(position, replacement)}, \texttt{sexpr()}, and \texttt{dump()}.
+
+Relationships to S-expressions are direct: \texttt{dsl::parse\_term(source)}
+parses a term from text, \texttt{dsl::term\_from\_sexpr} converts an
+\texttt{SExpr}, and \texttt{Term::sexpr()}/\texttt{dump()} go the other way.
+The variable convention is shared with \Cref{app:libdsl-sexpr}: an unquoted
+\texttt{?name} is a variable, so \texttt{parse\_term("(f ?x a)")} has one
+variable and one constant.
+
+The unification helpers are:
+
+\begin{itemize}
+\item \texttt{dsl::TermSubstitution} -- an
+\texttt{std::unordered\_map<std::string, Term>}.
+\item \texttt{dsl::match\_term(pattern, subject)} -- one-way matching, returns
+an \texttt{optional<TermSubstitution>}.
+\item \texttt{dsl::substitute(term, bindings)} -- applies a substitution,
+returning a new \texttt{Term}.
+\item \texttt{dsl::unify\_terms(left, right)} -- two-way unification with an
+occurs check; returns an \texttt{optional<TermSubstitution>} or empty when the
+terms cannot be unified.
+\end{itemize}
+
+\section{A Third Worked Example: Unification and Bounded Rewriting}
+
+This program parses a term, unifies two terms, applies the resulting
+substitution, and normalises a term with a bounded rewrite system. It is
+complete C++20.
+
+\begin{verbatim}
+#include "LibDSL.hpp"
+#include <iostream>
+
+int main() {
+    using namespace dsl;
+
+    Term t = parse_term("(f ?x a)");
+    std::cout << t.dump() << " ground=" << t.ground()
+              << " size=" << t.size() << "\n";   // (f ?x a) ground=0 size=3
+
+    auto subst = unify_terms(parse_term("(f ?x a)"),
+                            parse_term("(f b ?y)"));
+    if (subst) {
+        std::cout << "x=" << subst->at("x").dump() << "\n";  // x=b
+        std::cout << substitute(parse_term("(g ?x)"), *subst).dump() << "\n";
+        // (g b)
+    }
+
+    TermRewriteSystem system;
+    system.add_rule("(= (double ?x) (add ?x ?x))");
+    auto reduced = system.normalize(parse_term("(double (double one))"), 100);
+    std::cout << reduced.term.dump() << " steps=" << reduced.steps
+              << " normal=" << reduced.normal_form() << "\n";
+    // (add (add one one) (add one one)) steps=3 normal=1
+}
+\end{verbatim}
+
+The rewrite infrastructure is \texttt{dsl::TermRule} (name, \texttt{lhs},
+\texttt{rhs}, with \texttt{validate()}), \texttt{dsl::term\_rule(source)},
+\texttt{dsl::TermRewriteSystem} (\texttt{add\_rule}, \texttt{rules},
+\texttt{rewrite\_once}, \texttt{normalize}), the strategy enum
+\texttt{dsl::RewriteStrategy} (\texttt{Outermost} / \texttt{Innermost}), and
+the outcome types \texttt{TermRewriteStep}, \texttt{TermReductionResult}
+(\texttt{term}, \texttt{steps}, \texttt{stop}, \texttt{normal\_form()}), and
+\texttt{dsl::ReductionStop} (\texttt{NormalForm} / \texttt{StepLimit}).
+\texttt{normalize} takes a \texttt{max\_steps} (default 1000) and a strategy;
+a rule that rewrites forever stops at \texttt{StepLimit} rather than hanging.
+A \texttt{TermRule} must have a non-variable left-hand side and may not
+introduce right-hand-side variables absent from the left.
+
+\section{Shared-Term Graph Reduction and DOT}
+
+\texttt{dsl::TermGraph} represents terms as a shared directed graph (a DAG),
+so identical subterms are stored once. It reuses \texttt{TermRewriteSystem}
+but reduces shared nodes instead of copying trees. Its public methods include
+\texttt{graph()} (the underlying \texttt{DirectedGraph<TermGraphLabel,
+std::size\_t>}), \texttt{add\_node(symbol, children)}, \texttt{add(term,
+share = true)} (also from a \texttt{std::string\_view}),
+\texttt{to\_term(root)}, \texttt{rewrite\_once(root, system, strategy)},
+\texttt{reduce(root, system, max\_steps, strategy)},
+\texttt{collect\_garbage(roots)}, and \texttt{to\_dot(name)}. Reduction returns
+a \texttt{dsl::GraphReductionResult} (\texttt{root}, \texttt{steps},
+\texttt{stop}, \texttt{normal\_form()}); a single step is a
+\texttt{dsl::GraphRewriteStep}. Node labels are \texttt{dsl::TermGraphLabel}
+(\texttt{symbol}, \texttt{is\_variable}).
+
+This is exactly the machinery MuLL uses: as described in
+\Cref{app:libdsl-mull}, it reduces a shared term graph outermost-first using
+directed \texttt{(rewrite name pattern replacement)} rules from
+\path{rwbank/mull.sexpr}, with a bounded step count. The same faculty is
+therefore useful both for standalone symbolic computation and as the
+optimisation engine behind an embedded language.
+
+\section{A Fourth Worked Example: DOT and Graph Reduction}
+
+This program builds a labelled directed multigraph, exports it to DOT, then
+reduces a shared-term graph and prints both the reduced term and the graph's
+DOT representation. It is complete C++20.
+
+\begin{verbatim}
+#include "LibDSL.hpp"
+#include <iostream>
+
+int main() {
+    using namespace dsl;
+
+    DirectedGraph<std::string, std::string> g;
+    auto a = g.add_node("parse");
+    auto b = g.add_node("check");
+    auto c = g.add_node("emit");
+    g.add_edge(a, b, "ast");
+    g.add_edge(b, c, "typed");
+    g.add_edge(a, c, "fast-path");
+    std::cout << g.to_dot("pipeline");
+    // digraph "pipeline" {
+    //   n0 [label="parse"];  n1 [label="check"];  n2 [label="emit"];
+    //   n0 -> n1 [label="ast"];  ...
+    // }
+
+    TermRewriteSystem system;
+    system.add_rule("(= (double ?x) (add ?x ?x))");
+    TermGraph tg;
+    auto root = tg.add("(double (double one))");
+    auto r = tg.reduce(root, system, 100);
+    std::cout << "steps=" << r.steps << " normal=" << r.normal_form()
+              << " term=" << tg.to_term(r.root).dump() << "\n";
+    std::cout << tg.to_dot();   // DOT of the shared term graph
+}
+\end{verbatim}
+
+Notice that graph reduction reports fewer steps than tree rewriting for the
+same term: shared subexpressions are rewritten once. \texttt{collect\_garbage}
+removes nodes no longer reachable from a chosen set of roots after reduction.
+
+\section{Limits, Gotchas, and Troubleshooting}
+
+\begin{itemize}
+\item \texttt{CFG::parse} matches terminals against token strings, not raw
+characters. Tokenise your input first, and make terminal names exactly equal
+to what your lexer emits.
+\item For ambiguous grammars \texttt{CFG::parse} returns the first discovered
+derivation, not all parses. If you need a parse forest or GLR-style behaviour,
+this faculty is not it; see \Cref{ch:glr-gll}.
+\item \texttt{CFG::validate()} (called automatically by \texttt{parse}) throws
+on an undefined start symbol or a nonterminal with no productions.
+\item The reusable Earley handle is \texttt{CFG::parse}. The dedicated
+\texttt{Earley} chart class and \texttt{GrammarIndex} are internal
+\texttt{dsl::live::syntax\_detail} types for the language front end; do not
+assume a \texttt{dsl::Earley} type exists, and do not construct those detail
+types directly unless you are working inside that subsystem.
+\item \texttt{unify\_terms} performs an occurs check and returns
+\texttt{std::nullopt} for non-unifiable terms or cyclic bindings. Variables
+are the unquoted \texttt{?name} form; a quoted atom is a constant.
+\item Both \texttt{normalize} and \texttt{reduce} are bounded by
+\texttt{max\_steps} (default 1000) and report \texttt{StepLimit} rather than
+running forever. Supply terminating, semantically valid rules.
+\item \texttt{DirectedGraph::to\_dot(name)} uses \texttt{operator<<} for
+labels; custom label types need a stream operator or the three-argument
+overload with explicit label callables. \texttt{dot\_quote} throws on control
+characters it cannot escape.
+\item \texttt{topological\_sort()} throws \texttt{std::invalid\_argument} on a
+cyclic graph; \texttt{shortest\_path} returns an empty optional when no path
+exists.
+\item Views and ids from \texttt{TermGraph} are stable until nodes are removed;
+call \texttt{collect\_garbage} only after you have extracted the roots you
+still need.
+\end{itemize}
+
+\section{Related Faculties}
+
+For the S-expression reader that parses grammar files, rule files, and term
+text, see \Cref{app:libdsl-sexpr}; for the e-graph alternative to destructive
+rewriting, see \Cref{ch:equality-saturation} and \Cref{app:libdsl-sexpr}.
+For value-type AST nodes produced by \texttt{CFG::parse}, see
+\Cref{app:libdsl-ast}, and for fixpoint AST rewriting see
+\Cref{app:libdsl-rewrite}. For the MuLL runtime that reuses shared-term graph
+reduction, see \Cref{app:libdsl-mull} and its instruction-selection client in
+\Cref{app:libdsl-isa}. For the synthesizer and REPL front end built on the
+bounded Earley chart, see \Cref{app:libdsl-cli} and \Cref{ch:synthesis}. For
+the theoretical background, see \Cref{ch:cfg} and \Cref{ch:glr-gll}.
